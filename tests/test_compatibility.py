@@ -1,7 +1,7 @@
 """The README's Compatibility table says what the code does.
 
-This file is the same in all four SecretSpace repositories (compare with
-cmp), and so is the section it checks: SECTION_SHA256 makes an edit to one
+This file is the same in the four PC and server repositories (compare with
+cmp), and so is the section it checks (the Android app's README has it too): SECTION_SHA256 makes an edit to one
 README fail until the section, and this file, are changed everywhere.
 """
 
@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-SECTION_SHA256 = "0a65d14706d2be34667ad7b1d10f3d61df5148702bde3797abd2b8caee5da012"
+SECTION_SHA256 = "9e514012affb006826a3a0117b08208460fee5c008049505dc33498495943af5"
 
 
 def _root():
