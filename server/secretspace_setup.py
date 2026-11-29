@@ -9,9 +9,11 @@ Linux (systemd):
     sudo python3 secretspace_setup.py tls          # turn HTTPS on (below)
     sudo python3 secretspace_setup.py migrate      # move an install from
                                                    # before the rename (below)
+    sudo python3 secretspace_setup.py admin add|remove NAME | admin list
 
 Windows (SecretSpace-Server-Installer.exe runs the first one for you):
     SecretSpace-Server-Setup.exe [setup] | new-token | show-token | remove
+    SecretSpace-Server-Setup.exe admin add|remove NAME | admin list
 
 `setup` asks which address to listen on (listing this machine's networks)
 and which port, writes them to sync.env, creates the token if there is none
@@ -42,6 +44,11 @@ needs a new setting. `migrate --dry-run` only shows what it would do;
 `migrate --undo` puts the old names back. On Windows the installer does the
 same by itself.
 
+`admin` says which accounts may use the app's Server admin window
+(<store>/_v2/admins.json). It is off until an account is added; only an
+account that exists on this server can be. The server reads the list on
+every request, so nothing is restarted.
+
 Standard library only, like the server.
 """
 
@@ -56,6 +63,7 @@ import ipaddress
 import subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import secretspace_server                                       # noqa: E402
 from secretspace_server import (DEFAULT_PORT, ENV_PREFIX,       # noqa: E402
                                 LEGACY_ENV_PREFIX, write_atomic)
 
@@ -1164,11 +1172,115 @@ def cmd_tls(args, ask=input, say=print, run=_run):
         "pretends to be the server is refused.")
 
 
+# ---------------------------------------------------------------------------
+# Server admins
+# ---------------------------------------------------------------------------
+#: The apps that have the Server admin window.
+ADMIN_APPS = "Windows 4.14 / Linux 2.12"
+
+
+def store_dir(args):
+    """The vault store the server uses: --store, else where the setup's
+    service or task points it."""
+    if getattr(args, "store", None):
+        return args.store
+    if args.platform == "windows":
+        return os.path.join(args.config_dir, "store")
+    return DATA_DIR + "/store"          # as in the systemd unit
+
+
+def admin_add(accounts, name, platform, say):
+    """Put an existing account on the list. None, or why it was refused."""
+    if not accounts.account(name):
+        names = accounts.usernames()
+        same = [n for n in names if n.lower() == name.lower()]
+        if same:
+            return (f"There is no account {name} on this server, but there "
+                    f"is {same[0]}: names are case-sensitive. Nothing "
+                    f"changed.")
+        if not names:
+            return (f"There is no account {name}: this server has no "
+                    f"accounts yet (in {os.path.dirname(accounts.root)}). "
+                    f"Nothing changed.")
+        return f"There is no account {name} on this server. Nothing changed."
+    current = accounts.admins()
+    if name in current:
+        say(f"{name} is a server admin already.")
+        return None
+    accounts.set_admins([*current, name])
+    path = os.path.join(accounts.root, secretspace_server.ADMINS_FILE)
+    if platform != "windows" and not _own_file(path):
+        say(f"Note: there is no user {SERVICE_USER} here; make sure the "
+            f"server can read {path}.")
+    say(f"{name} is now a server admin. The server reads the list on every "
+        f"request: no restart needed.")
+    say(f"In SecretSpace on a PC signed in as {name}: Settings -> Sync -> "
+        f"Server admin... (needs the app {ADMIN_APPS} or newer).")
+    return None
+
+
+def admin_remove(accounts, name, platform, say):
+    current = accounts.admins()
+    if name not in current:
+        same = [n for n in current if n.lower() == name.lower()]
+        say(f"{name} was not a server admin; nothing changed."
+            + (f" {same[0]} is (names are case-sensitive)." if same else ""))
+        return
+    accounts.set_admins([n for n in current if n != name])
+    path = os.path.join(accounts.root, secretspace_server.ADMINS_FILE)
+    if platform != "windows":
+        _own_file(path)
+    say(f"{name} is no longer a server admin (no restart needed).")
+    if len(current) == 1:
+        say("Admin is off (no admins).")
+
+
+def admin_list(accounts, say):
+    names = accounts.admins()
+    if not names:
+        say("Admin is off (no admins).")
+        return
+    say("Server admins:")
+    for name in names:
+        say(f"  {name}" + ("" if accounts.account(name) else
+                           "  (no such account on this server)"))
+
+
+def cmd_admin(args, ask=input, say=print, run=_run):
+    """
+    Who may use the Server admin window (DESIGN-ADMIN.md): the list in
+    <store>/_v2/admins.json. Only this command writes it, on the server
+    itself; nobody can make themselves an admin over the network.
+    From the menu (no action given) it shows the list and asks.
+    """
+    accounts = secretspace_server.AccountStore(store_dir(args))
+    action, name = getattr(args, "admin_action", None), \
+        getattr(args, "name", None)
+    if action is None:
+        admin_list(accounts, say)
+        answer = ask("Type add NAME or remove NAME, or Enter to go back: "
+                     ).strip().split(None, 1)
+        if len(answer) != 2 or answer[0].lower() not in ("add", "remove"):
+            if answer:
+                say("Nothing changed: type add NAME or remove NAME.")
+            return
+        action, name = answer[0].lower(), answer[1].strip()
+    if action == "list":
+        admin_list(accounts, say)
+    elif action == "add":
+        problem = admin_add(accounts, name, args.platform, say)
+        if problem:
+            sys.exit(problem)
+    else:
+        admin_remove(accounts, name, args.platform, say)
+
+
 #: What the menu offers, in order: (label, command).
 MENU = (("Change network, port or allowed addresses", "setup"),
         ("Replace the token", "new-token"),
         ("Show the token", "show-token"),
-        ("Turn HTTPS on (a new certificate)", "tls"))
+        ("Turn HTTPS on (a new certificate)", "tls"),
+        ("Server admins (who may use the admin window)", "admin"))
 
 
 def cmd_menu(args, ask=input, say=print, run=_run):
@@ -1212,7 +1324,8 @@ def cmd_menu(args, ask=input, say=print, run=_run):
 
 COMMANDS = {"setup": cmd_setup, "new-token": cmd_new_token,
             "show-token": cmd_show_token, "remove": cmd_remove,
-            "menu": cmd_menu, "migrate": cmd_migrate, "tls": cmd_tls}
+            "menu": cmd_menu, "migrate": cmd_migrate, "tls": cmd_tls,
+            "admin": cmd_admin}
 
 
 def is_admin(platform):
@@ -1283,10 +1396,23 @@ def parse_args(argv):
                      default="on")
     tls.add_argument("--yes", action="store_true",
                      help="do not ask for confirmation")
+    admin = sub.add_parser("admin", help="who may use the Server admin "
+                           "window of the app (off until one is added)")
+    admin.add_argument("--store", help="the vault store (default: "
+                       "/var/lib/secretspace/store, or the store folder "
+                       "beside sync.env on Windows)")
+    admin_sub = admin.add_subparsers(dest="admin_action", required=True)
+    admin_sub.add_parser("add", help="make an account on this server an "
+                         "admin").add_argument("name", metavar="NAME",
+                                               help="its exact username")
+    admin_sub.add_parser("remove", help="take an account off the "
+                         "list").add_argument("name", metavar="NAME")
+    admin_sub.add_parser("list", help="show the admins")
     # No command means setup, with every question asked.
     parser.set_defaults(command="setup", host=None, port=None, keep=False,
                         allow_from=None, yes=False, dry_run=False, undo=False,
-                        root="", action=None)
+                        root="", action=None, admin_action=None, name=None,
+                        store=None)
     args = parser.parse_args(argv)
     args.default_dir = args.config_dir is None
     if args.config_dir is None:

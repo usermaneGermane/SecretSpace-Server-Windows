@@ -21,8 +21,6 @@ sys.path.insert(0, os.path.join(
 
 import secretspace_server                                           # noqa: E402
 import secretspace_setup                                            # noqa: E402
-import secretspace_server_exe                                       # noqa: E402
-import secretspace_server_setup_exe                                 # noqa: E402
 
 
 def listen(environ, host=None, port=None):
@@ -636,7 +634,7 @@ def test_bind_without_retry_fails_at_once(monkeypatch):
         secretspace_server.bind("10.9.9.9", 9000)
 
 
-# --- SecretSpace-Server.exe and SecretSpace-Server-Setup.exe -------------------------
+# --- the Windows task (secretspace_setup.py is the same file on both systems) --
 
 def test_the_task_runs_the_server_not_the_setup_program():
     """Run from SecretSpace-Server-Setup.exe, the task must still start
@@ -657,37 +655,33 @@ def test_from_source_the_task_runs_secretspace_server_py():
     assert prefix[0].endswith("secretspace_server.py")
 
 
-def test_the_setup_program_double_clicked_opens_the_menu(monkeypatch):
-    seen = []
-    monkeypatch.setattr(secretspace_setup, "main", seen.append)
-    secretspace_server_setup_exe.main([])
-    assert seen == [["menu"]]
 
 
 # --- the menu ----------------------------------------------------------------
 
 def test_the_menu_offers_network_port_and_the_token(tmp_path):
     run_setup(tmp_path, argv=["setup", "--host", "10.8.0.1", "--port", "9000"])
-    out, _ = run_setup(tmp_path, answers=["5"], argv=["menu"])
+    out, _ = run_setup(tmp_path, answers=["6"], argv=["menu"])
     assert "Listening on 10.8.0.1:9000" in out
     assert "1) Change network, port or allowed addresses" in out
     assert "2) Replace the token" in out
     assert "3) Show the token" in out
     assert "4) Turn HTTPS on (a new certificate)" in out
-    assert "5) Close" in out
+    assert "5) Server admins (who may use the admin window)" in out
+    assert "6) Close" in out
 
 
 def test_the_menu_replaces_the_token(tmp_path):
     run_setup(tmp_path, argv=["setup", "--host", "10.8.0.1", "--port", "9000"])
     old = (tmp_path / "token").read_text().strip()
-    out, _ = run_setup(tmp_path, answers=["2", "y", "5"], argv=["menu"])
+    out, _ = run_setup(tmp_path, answers=["2", "y", "6"], argv=["menu"])
     new = (tmp_path / "token").read_text().strip()
     assert new != old and new in out
 
 
 def test_the_menu_changes_the_port_then_comes_back(tmp_path):
     run_setup(tmp_path, argv=["setup", "--host", "10.8.0.1", "--port", "9000"])
-    out, _ = run_setup(tmp_path, answers=["1", "", "9443", "", "3", "5"],
+    out, _ = run_setup(tmp_path, answers=["1", "", "9443", "", "3", "6"],
                        argv=["menu"])
     assert secretspace_setup.read_env(tmp_path / "sync.env")["SECRETSPACE_PORT"] == \
         "9443"
@@ -697,14 +691,14 @@ def test_the_menu_changes_the_port_then_comes_back(tmp_path):
 
 
 def test_the_menu_shows_a_problem_and_carries_on(tmp_path):
-    out, _ = run_setup(tmp_path, answers=["3", "5"], argv=["menu"])
+    out, _ = run_setup(tmp_path, answers=["3", "6"], argv=["menu"])
     assert "Not set up yet." in out
     assert "no token yet" in out           # show-token stopped; menu did not
 
 
 def test_the_menu_asks_again_after_a_wrong_choice(tmp_path):
-    out, _ = run_setup(tmp_path, answers=["9", "x", "5"], argv=["menu"])
-    assert out.count("Type a number from 1 to 5.") == 2
+    out, _ = run_setup(tmp_path, answers=["9", "x", "6"], argv=["menu"])
+    assert out.count("Type a number from 1 to 6.") == 2
 
 
 def test_the_menu_closes_on_end_of_input(tmp_path):
@@ -721,36 +715,174 @@ def test_the_menu_does_not_add_a_second_press_enter(tmp_path):
     asked = []
     secretspace_setup.main(["--config-dir", str(tmp_path), "--platform", "linux",
                         "--pause", "menu"],
-                       ask=lambda prompt: asked.append(prompt) or "5",
+                       ask=lambda prompt: asked.append(prompt) or "6",
                        say=lambda line: None, run=FakeSystem())
     assert asked == ["Choice: "]
 
 
-def test_the_setup_program_passes_commands_on(monkeypatch):
-    seen = []
-    monkeypatch.setattr(secretspace_setup, "main", seen.append)
-    monkeypatch.setattr(secretspace_server, "main",
-                        lambda a: pytest.fail("the server must not start"))
-    secretspace_server_setup_exe.main(["--pause", "new-token"])
-    assert seen == [["--pause", "new-token"]]
+# --- server admins (DESIGN-ADMIN.md) -----------------------------------------
+
+def make_account(store, name):
+    """An account as the server stores it (only what the setup looks at)."""
+    folder = store / "_v2" / "accounts"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / (name.lower() + ".json")).write_text(
+        json.dumps({"username": name}), encoding="utf-8")
 
 
-def test_the_server_exe_still_hands_old_commands_over(monkeypatch):
-    """Installs from before the split uninstall with
-    `SecretSpace-Server.exe remove`; that must keep working."""
-    seen = []
-    monkeypatch.setattr(secretspace_setup, "main", seen.append)
-    secretspace_server_exe.main(["remove"])
-    assert seen == [["remove"]]
+def admins_file(store):
+    return store / "_v2" / secretspace_server.ADMINS_FILE
 
 
-def test_the_exe_sends_commands_to_setup_and_the_rest_to_the_server(
-        monkeypatch):
-    seen = []
-    monkeypatch.setattr(secretspace_setup, "main", lambda a: seen.append(("setup", a)))
-    monkeypatch.setattr(secretspace_server, "main",
-                        lambda a: seen.append(("server", a)))
-    secretspace_server_exe.main(["--pause", "new-token"])
-    secretspace_server_exe.main(["--host", "0.0.0.0", "--port", "8787"])
-    assert seen == [("setup", ["--pause", "new-token"]),
-                    ("server", ["--host", "0.0.0.0", "--port", "8787"])]
+@pytest.fixture
+def owned(monkeypatch):
+    """Stands in for the chown to the service user; records each path."""
+    paths = []
+    monkeypatch.setattr(secretspace_setup, "_own_file",
+                        lambda path: paths.append(path) or True)
+    return paths
+
+
+def admin_cmd(tmp_path, *argv, platform="linux", answers=()):
+    store = tmp_path / "store"
+    extra = ["--store", str(store)] if platform == "linux" else []
+    return run_setup(tmp_path, answers, ["admin", *extra, *argv],
+                     platform=platform)
+
+
+def test_admin_is_off_until_an_admin_is_added(tmp_path):
+    out, _ = admin_cmd(tmp_path, "list")
+    assert out == "Admin is off (no admins)."
+
+
+def test_admin_add_writes_the_file_the_server_reads(tmp_path, owned):
+    store = tmp_path / "store"
+    make_account(store, "alice")
+    out, system = admin_cmd(tmp_path, "add", "alice")
+    assert json.loads(admins_file(store).read_text()) == {"admins": ["alice"]}
+    assert secretspace_server.AccountStore(str(store)).admins() == ["alice"]
+    assert "Settings -> Sync -> Server admin" in out
+    assert "signed in as alice" in out and "Windows 4.14 / Linux 2.12" in out
+    assert "no restart needed" in out
+    assert not system.restarted and not system.calls
+
+
+def test_admin_add_gives_the_file_to_the_service_user_on_linux(tmp_path, owned):
+    make_account(tmp_path / "store", "alice")
+    admin_cmd(tmp_path, "add", "alice")
+    assert owned == [str(admins_file(tmp_path / "store"))]
+
+
+def test_admin_on_windows_uses_the_store_beside_sync_env(tmp_path, owned):
+    make_account(tmp_path / "store", "alice")
+    admin_cmd(tmp_path, "add", "alice", platform="windows")
+    assert json.loads(admins_file(tmp_path / "store").read_text()) == \
+        {"admins": ["alice"]}
+    assert owned == []                  # the folder's ACL covers it there
+
+
+def test_admin_on_linux_defaults_to_the_services_store():
+    args = secretspace_setup.parse_args(["--platform", "linux", "admin",
+                                         "list"])
+    assert secretspace_setup.store_dir(args) == "/var/lib/secretspace/store"
+
+
+def test_admin_add_twice_keeps_one_entry(tmp_path, owned):
+    store = tmp_path / "store"
+    make_account(store, "alice")
+    admin_cmd(tmp_path, "add", "alice")
+    out, _ = admin_cmd(tmp_path, "add", "alice")
+    assert "already" in out
+    assert json.loads(admins_file(store).read_text()) == {"admins": ["alice"]}
+
+
+def test_admin_add_keeps_the_others(tmp_path, owned):
+    store = tmp_path / "store"
+    make_account(store, "bob")
+    make_account(store, "alice")
+    admin_cmd(tmp_path, "add", "bob")
+    admin_cmd(tmp_path, "add", "alice")
+    assert json.loads(admins_file(store).read_text()) == \
+        {"admins": ["alice", "bob"]}
+    out, _ = admin_cmd(tmp_path, "list")
+    assert out == "Server admins:\n  alice\n  bob"
+
+
+def test_admin_add_refuses_an_account_that_does_not_exist(tmp_path, owned):
+    make_account(tmp_path / "store", "alice")
+    with pytest.raises(SystemExit) as stop:
+        admin_cmd(tmp_path, "add", "mallory")
+    assert "no account mallory" in str(stop.value)
+    assert not admins_file(tmp_path / "store").exists()
+
+
+def test_admin_add_on_a_server_without_accounts_says_so(tmp_path, owned):
+    with pytest.raises(SystemExit) as stop:
+        admin_cmd(tmp_path, "add", "alice")
+    assert "no accounts yet" in str(stop.value)
+    assert not admins_file(tmp_path / "store").exists()
+
+
+def test_admin_add_says_names_are_case_sensitive(tmp_path, owned):
+    make_account(tmp_path / "store", "Alice")
+    with pytest.raises(SystemExit) as stop:
+        admin_cmd(tmp_path, "add", "alice")
+    assert "names are case-sensitive" in str(stop.value)
+    assert "Alice" in str(stop.value)
+    assert not admins_file(tmp_path / "store").exists()
+
+
+def test_admin_remove_takes_it_off_the_list(tmp_path, owned):
+    store = tmp_path / "store"
+    make_account(store, "alice")
+    make_account(store, "bob")
+    admin_cmd(tmp_path, "add", "alice")
+    admin_cmd(tmp_path, "add", "bob")
+    owned.clear()
+    out, _ = admin_cmd(tmp_path, "remove", "alice")
+    assert "alice is no longer a server admin" in out
+    assert json.loads(admins_file(store).read_text()) == {"admins": ["bob"]}
+    assert owned == [str(admins_file(store))]
+    out, _ = admin_cmd(tmp_path, "remove", "bob")
+    assert "Admin is off" in out
+    assert json.loads(admins_file(store).read_text()) == {"admins": []}
+
+
+def test_admin_remove_of_a_name_not_on_the_list_says_so(tmp_path, owned):
+    store = tmp_path / "store"
+    make_account(store, "Alice")
+    admin_cmd(tmp_path, "add", "Alice")
+    before = admins_file(store).read_text()
+    out, _ = admin_cmd(tmp_path, "remove", "alice")
+    assert "alice was not a server admin; nothing changed" in out
+    assert "case-sensitive" in out
+    assert admins_file(store).read_text() == before
+
+
+def test_admin_list_marks_a_name_whose_account_is_gone(tmp_path):
+    store = tmp_path / "store"
+    secretspace_server.AccountStore(str(store)).set_admins(["ghost"])
+    out, _ = admin_cmd(tmp_path, "list")
+    assert "ghost  (no such account on this server)" in out
+
+
+def test_admin_needs_an_action():
+    with pytest.raises(SystemExit):
+        secretspace_setup.parse_args(["admin"])
+
+
+def test_the_menu_adds_an_admin(tmp_path, owned):
+    make_account(tmp_path / "store", "alice")
+    out, _ = run_setup(tmp_path, answers=["5", "add alice", "5", "", "6"],
+                       argv=["menu"], platform="windows")
+    assert "alice is now a server admin" in out
+    assert "Server admins:\n  alice" in out
+    assert json.loads(admins_file(tmp_path / "store").read_text()) == \
+        {"admins": ["alice"]}
+
+
+def test_the_menu_shows_a_refused_admin_and_carries_on(tmp_path, owned):
+    out, _ = run_setup(tmp_path, answers=["5", "add nobody", "6"],
+                       argv=["menu"], platform="windows")
+    assert "no account nobody" in out
+    assert "6) Close" in out

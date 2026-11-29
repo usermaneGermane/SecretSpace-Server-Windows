@@ -75,7 +75,7 @@ def bob(server):
 def test_health_says_the_server_has_vaults(server):
     _, _, body = server.request("GET", "/health", token=None)
     assert body["features"] == ["vaults", "sharing", "recovery", "signed-keys",
-                                "format-2"]
+                                "format-2", "admin"]
 
 
 # --- create --------------------------------------------------------------------
