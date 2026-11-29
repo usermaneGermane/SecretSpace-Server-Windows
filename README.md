@@ -68,7 +68,7 @@ PCs — or both on one PC.
 |---|---|
 | `SecretSpace-Server-Installer.exe` | **installs** (or upgrades) the server — the download |
 | `SecretSpace-Server.exe` | **is** the server; the startup task runs it, you never need to |
-| `SecretSpace-Server-Setup.exe` | **changes the settings** — network, port, token. Installs and unpacks nothing |
+| `SecretSpace-Server-Setup.exe` | **changes the settings** — network, port, token, server admins. Installs and unpacks nothing |
 
 ## Install
 
@@ -140,7 +140,9 @@ administrator rights) and it shows where the server listens now, then:
   1) Change network, port or allowed addresses
   2) Replace the token
   3) Show the token
-  4) Close
+  4) Turn HTTPS on (a new certificate)
+  5) Server admins (who may use the admin window)
+  6) Close
 ```
 
 After each choice the menu comes back, so you can change the port and then
@@ -172,6 +174,30 @@ unlock each synced vault, open **Settings → Sync**, paste the new token, keep
 the address, and press **Save & sync**. A leaked token lets someone read and
 overwrite the encrypted blobs, never decrypt them — but replace it anyway,
 and if the vault might have been copied, change the master password too.
+
+## Server admins
+
+The app's **Server admin** window (Settings → Sync → **Server admin…**)
+shows the server's status, its accounts and its log, and sets the sign-up
+code. Only an account on the server's admin list can open it, and only the
+setup changes the list, as an administrator on this PC — nobody can make
+themselves an admin over the network. Admin is off until an account is
+added.
+
+Choose **Server admins** in the menu: it shows the list, then type
+`add NAME` or `remove NAME`. Or from an administrator terminal:
+
+```
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin add NAME
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin remove NAME
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin list
+```
+
+`NAME` is the username of an account on this server, exactly as it was
+created: names are case-sensitive, and a name that is not an account is
+refused. The list is `C:\ProgramData\SecretSpace Server\store\_v2\admins.json`.
+The server reads it on every request, so nothing needs a restart. The
+window needs the app Windows 4.14 / Linux 2.12 or newer.
 
 ## Upgrading
 
@@ -669,6 +695,9 @@ Windows and Linux apps, side by side with them:
   can say that an app is too old. A vault can say which version it needs: an
   older app that knows the check opens it **read-only** instead of damaging
   it. Nothing asks for that yet. Older servers and apps work as before.
+- **The Server admin window** needs Windows 4.14 / Linux 2.12 and server
+  2.5.0 (Linux) / 2.4.0 (Windows). Older servers keep working with every
+  app; the window then says the server is too old.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
 <!-- compatibility:end -->

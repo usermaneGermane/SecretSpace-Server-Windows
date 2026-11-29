@@ -21,8 +21,11 @@ Standard library only, so it runs on any box with Python 3 and nothing to
 install. See README.md for deployment.
 """
 
+import collections
 import os
+import platform
 import re
+import shutil
 import socket
 import ssl
 import sys
@@ -315,6 +318,18 @@ MAX_VAULTS_LISTED = 200
 AUDIT_ROTATE_BYTES = 2 * 1024 * 1024
 #: Lines an owner is sent when asking for a vault's log.
 AUDIT_LINES_SENT = 200
+
+#: The server admin API (Windows 4.14 / Linux 2.12 apps). Who may use it is in
+#: <store>/_v2/ADMINS_FILE, which only `secretspace-setup admin` writes, as
+#: root on the server: nobody can make themselves an admin over the network.
+ADMINS_FILE = "admins.json"
+#: The sign-up code an admin set (<store>/_v2/SIGNUP_FILE). Without the file
+#: the server's token is the sign-up code, as before 2.5.0 / 2.4.0.
+SIGNUP_FILE = "signup.json"
+#: Access-log lines kept in memory for an admin to read (since the start).
+RECENT_LOG_LINES = 500
+#: The longest admin log asked for at once.
+ADMIN_LOG_LINES = 1000
 
 #: Vaults an account may make besides its personal one. Whoever holds the
 #: sign-up code can make an account; this keeps one from filling the disk
@@ -1220,6 +1235,188 @@ class AccountStore:
         members = self._read_json(self._members_path(vault_id)) or {}
         return int(members.get("key_generation", 0))
 
+    # -- the server admin (DESIGN-ADMIN.md) -----------------------------------------
+    def admins(self) -> list:
+        """The accounts that may use the admin API; [] when admin is off."""
+        try:
+            data = self._read_json(os.path.join(self.root, ADMINS_FILE)) or {}
+        except (OSError, ValueError):
+            return []
+        names = data.get("admins") if isinstance(data, dict) else None
+        return [n for n in names or [] if isinstance(n, str) and valid_username(n)]
+
+    def set_admins(self, names: list) -> None:
+        """Only for secretspace-setup, on the server itself."""
+        os.makedirs(self.root, exist_ok=True)
+        self._write_json(os.path.join(self.root, ADMINS_FILE),
+                         {"admins": sorted(set(names), key=str.lower)})
+
+    def signup(self):
+        """The sign-up code an admin set: {"open", "code"}, or None when none
+        was set (then the server's token is the code)."""
+        try:
+            data = self._read_json(os.path.join(self.root, SIGNUP_FILE))
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            return None
+        code = data.get("code") if isinstance(data.get("code"), str) else ""
+        return {"open": bool(data.get("open")) and len(code) >= 16, "code": code}
+
+    def new_signup_code(self) -> str:
+        code = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
+        self._write_json(os.path.join(self.root, SIGNUP_FILE),
+                         {"open": True, "code": code, "set_at": utc_now()})
+        return code
+
+    def close_signup(self) -> None:
+        self._write_json(os.path.join(self.root, SIGNUP_FILE),
+                         {"open": False, "code": "", "set_at": utc_now()})
+
+    def usernames(self) -> list:
+        folder = os.path.join(self.root, "accounts")
+        try:
+            files = sorted(os.listdir(folder))
+        except OSError:
+            return []
+        names = []
+        for name in files:
+            if not name.endswith(".json"):
+                continue
+            try:
+                record = self._read_json(os.path.join(folder, name)) or {}
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and valid_username(record.get("username", "")):
+                names.append(record["username"])
+        return sorted(names, key=str.lower)
+
+    def _vault_bytes(self, vault_id: str) -> int:
+        total = 0
+        for folder, _, files in os.walk(os.path.join(self.vaults.root, vault_id)):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(folder, name))
+                except OSError:
+                    pass
+        return total
+
+    def _last_logins(self) -> dict:
+        """username -> when it last logged in, from the log of logins."""
+        found = {}
+        for path in (self._audit_path() + ".1", self._audit_path()):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    for text in f:
+                        try:
+                            line = json.loads(text)
+                        except ValueError:
+                            continue
+                        if isinstance(line, dict) and line.get("event") == "login":
+                            found[line.get("by", "")] = line.get("at", "")
+            except OSError:
+                pass
+        return found
+
+    def admin_accounts(self) -> list:
+        admins = {n.lower() for n in self.admins()}
+        logins = self._last_logins()
+        out = []
+        for name in self.usernames():
+            record = self.account(name) or {}
+            vaults = [record.get("personal_vault")] + list(record.get("vaults", []))
+            vaults = [v for v in vaults if v and VAULT_ID.match(v)]
+            out.append({"username": name, "created_at": record.get("created_at", ""),
+                        "last_login": logins.get(name, ""),
+                        "vaults": len(vaults),
+                        "bytes": sum(self._vault_bytes(v) for v in vaults),
+                        "disabled": bool(record.get("disabled")),
+                        "admin": name.lower() in admins})
+        return out
+
+    def set_disabled(self, name: str, disabled: bool) -> None:
+        """An admin turns an account off (or on again); its sessions end."""
+        with _lock:
+            record = self.account(name)
+            if record is None:
+                raise V2Error(404, "There is no such account.")
+            record["disabled"] = bool(disabled)
+            self._write_json(self._account_path(name), record)
+        if disabled:
+            self._drop_expired_sessions(user_to_end=name)
+
+    def delete_account(self, name: str) -> dict:
+        """
+        An admin deletes an account: its personal vault, its sessions, and its
+        place in every shared vault. A vault it was the only member of goes
+        (moved to <store>/_v2/deleted, as a deleted vault is). Refused while it
+        is the only owner of a vault that has other members.
+        """
+        with _lock:
+            record = self.account(name)
+            if record is None:
+                raise V2Error(404, "There is no such account.")
+            shared = [v for v in record.get("vaults", []) if VAULT_ID.match(v or "")]
+            alone, blocked = [], []
+            for vault_id in shared:
+                members = self._read_json(self._members_path(vault_id)) or {}
+                people = members.get("members", {})
+                if name not in people:
+                    continue
+                if len(people) == 1:
+                    alone.append(vault_id)
+                elif self._owners(members) == [name]:
+                    blocked.append(vault_id)
+            if blocked:
+                raise V2Error(409, f"{name} is the only owner of "
+                                   f"{len(blocked)} shared vault(s) with other "
+                                   "members. Make one of those members an "
+                                   "owner first (Members, on a device of "
+                                   f"{name}), then delete the account.")
+            for vault_id in shared:
+                if vault_id in alone:
+                    continue
+                members = self._read_json(self._members_path(vault_id)) or {}
+                if members.get("members", {}).pop(name, None) is not None:
+                    self._write_json(self._members_path(vault_id), members)
+            gone = [record.get("personal_vault")] + alone
+            graveyard = os.path.join(self.root, "deleted")
+            os.makedirs(graveyard, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            for vault_id in gone:
+                if vault_id and VAULT_ID.match(vault_id) and \
+                        os.path.isdir(os.path.join(self.vaults.root, vault_id)):
+                    os.replace(os.path.join(self.vaults.root, vault_id),
+                               os.path.join(graveyard, f"{vault_id}-{stamp}"))
+            os.replace(self._account_path(name),
+                       os.path.join(graveyard, f"account-{name.lower()}-{stamp}.json"))
+        self._drop_expired_sessions(user_to_end=name)
+        return {"vaults_deleted": len([v for v in gone if v]),
+                "vaults_left": len(shared) - len(alone)}
+
+    def vault_count(self) -> int:
+        try:
+            return len([n for n in os.listdir(self.vaults.root) if VAULT_ID.match(n)])
+        except OSError:
+            return 0
+
+    def login_log(self, limit: int) -> list:
+        """The newest lines of the log of logins (and admin actions), newest first."""
+        lines = []
+        for path in (self._audit_path() + ".1", self._audit_path()):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    for text in f:
+                        try:
+                            line = json.loads(text)
+                        except ValueError:
+                            continue
+                        if isinstance(line, dict):
+                            lines.append(line)
+            except OSError:
+                pass
+        return lines[::-1][:limit]
+
     def role(self, username: str, vault_id: str):
         """This user's role in the vault, or None (also for no such vault)."""
         if not VAULT_ID.match(vault_id or ""):
@@ -1272,8 +1469,12 @@ class Handler(BaseHTTPRequestHandler):
         Flushed per line: under systemd stderr is a pipe, and before Python
         3.9 a pipe is block-buffered, so the journal would lag behind.
         """
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        line = "%s - %s" % (self.address_string(), fmt % args)
+        sys.stderr.write(line + "\n")
         sys.stderr.flush()
+        recent = getattr(self.server, "recent_log", None)
+        if recent is not None:
+            recent.append(utc_now() + " " + line)
 
     def log_request(self, code="-", size="-"):
         """The standard access line, with the query string cut out."""
@@ -1320,13 +1521,14 @@ class Handler(BaseHTTPRequestHandler):
             # 12-word phrase (2.0.0-alpha.4). "signed-keys" = a signature is
             # kept with every wrapped vault key (2.0.0-alpha.5). "format-2" =
             # accounts and vaults in the format SecretSpace 4 writes (2.1.0).
+            # "admin" = the server admin API (Linux 2.5.0 / Windows 2.4.0).
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
                                     "api": [1, 2],
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
-                                                 "format-2"]})
+                                                 "format-2", "admin"]})
         if self._refused():
             return None
         if self._is_v2():
@@ -1552,9 +1754,19 @@ class Handler(BaseHTTPRequestHandler):
             accounts.audit(None, "account_recovered", done["username"], address)
             return self._send(200, done)
         if route == ("POST", "accounts", 1):
-            # The sign-up code is the server's token: whoever was given it may
-            # make an account here, as whoever has it may sync a 2.x vault.
-            if not self._authorised():
+            # The sign-up code: the one an admin set, else the server's token
+            # (whoever was given it may make an account here, as whoever has
+            # it may sync a 2.x vault).
+            signup = accounts.signup()
+            if signup is not None and not signup["open"]:
+                return self._error(403, "Sign-up is closed on this server. "
+                                        "Ask its admin for a sign-up code.")
+            if signup is not None:
+                given = self._bearer()
+                if not hmac.compare_digest(given.encode("utf-8"),
+                                           signup["code"].encode("utf-8")):
+                    return self._error(401, "Bad or missing sign-up code.")
+            elif not self._authorised():
                 return self._error(401, "Bad or missing sign-up code (the "
                                         "server's token).")
             body = self._read_body()
@@ -1569,6 +1781,9 @@ class Handler(BaseHTTPRequestHandler):
         username = accounts.session_user(token)
         if username is None:
             return self._error(401, "Not logged in, or the login has expired.")
+
+        if parts and parts[0] == "admin":
+            return self._v2_admin(accounts, method, parts[1:], username, address)
 
         if route == ("GET", "me", 1):
             return self._send(200, accounts.me(username))
@@ -1652,6 +1867,93 @@ class Handler(BaseHTTPRequestHandler):
                 return self._store_blob(accounts.vaults, vault_id,
                                         check=check, stored=stored)
         return self._error(404, "No such endpoint.")
+
+    def _v2_admin(self, accounts, method, parts, admin, address):
+        """/v2/admin/...: only for an account on the server's admin list."""
+        admins = accounts.admins()
+        if not admins:
+            return self._error(403, "Admin is off on this server. To turn it "
+                                    "on, run on the server: "
+                                    + admin_add_command(admin))
+        if admin.lower() not in {name.lower() for name in admins}:
+            return self._error(403, f"{admin} is not an admin of this server. "
+                                    "On the server: " + admin_add_command(admin))
+        what = (method, parts[0] if parts else "", len(parts))
+        if what == ("GET", "status", 1):
+            return self._send(200, self._admin_status(accounts, admins))
+        if what == ("GET", "accounts", 1):
+            return self._send(200, {"accounts": accounts.admin_accounts()})
+        if what[1] == "accounts" and len(parts) in (2, 3):
+            name = parts[1]
+            if not valid_username(name) or accounts.account(name) is None:
+                return self._error(404, "There is no such account.")
+            known = (method == "POST" and len(parts) == 3 and
+                     parts[2] in ("disable", "enable")) or                 (method == "DELETE" and len(parts) == 2)
+            if not known:
+                return self._error(404, "No such endpoint.")
+            if name.lower() == admin.lower():
+                return self._error(400, "An admin cannot do that to their own "
+                                        "account here.")
+            if method == "POST":
+                accounts.set_disabled(name, parts[2] == "disable")
+                accounts.audit(None, "admin_" + parts[2], admin, address, account=name)
+                return self._send(200, {})
+            done = accounts.delete_account(name)
+            accounts.audit(None, "admin_delete", admin, address, account=name)
+            return self._send(200, done)
+        if what == ("GET", "signup", 1):
+            return self._send(200, self._admin_signup(accounts))
+        if what == ("POST", "signup", 1):
+            body = self._read_body()
+            if body is None:
+                return None
+            action = body.get("action")
+            if action == "new":
+                accounts.new_signup_code()
+                accounts.audit(None, "admin_signup_new", admin, address)
+            elif action == "off":
+                accounts.close_signup()
+                accounts.audit(None, "admin_signup_off", admin, address)
+            else:
+                return self._error(400, 'The action is "new" or "off".')
+            return self._send(200, self._admin_signup(accounts))
+        if what == ("GET", "log", 1):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                limit = int((query.get("limit") or ["200"])[0])
+            except ValueError:
+                limit = 200
+            limit = max(1, min(limit, ADMIN_LOG_LINES))
+            recent = list(getattr(self.server, "recent_log", []))
+            return self._send(200, {"events": accounts.login_log(limit),
+                                    "access": recent[::-1][:limit]})
+        return self._error(404, "No such endpoint.")
+
+    def _admin_signup(self, accounts) -> dict:
+        signup = accounts.signup()
+        if signup is None:
+            return {"open": True, "code": self.server.token, "source": "token"}
+        return {"open": signup["open"], "code": signup["code"], "source": "admin"}
+
+    def _admin_status(self, accounts, admins) -> dict:
+        try:
+            disk = shutil.disk_usage(accounts.root)
+            disk = {"free": disk.free, "total": disk.total}
+        except OSError:
+            disk = {}
+        tls = {"on": False}
+        cert = getattr(self.server, "tls_cert", None)
+        if cert:
+            tls = {"on": True, **certificate_facts(cert)}
+        started = getattr(self.server, "started_at", None)
+        return {"version": SERVER_VERSION, "started_at": started or "",
+                "platform": platform.platform(terse=True),
+                "python": platform.python_version(), "disk": disk,
+                "accounts": len(accounts.usernames()),
+                "vaults": accounts.vault_count(), "tls": tls,
+                "min_client": MIN_CLIENT,
+                "signup_open": self._admin_signup(accounts)["open"],
+                "admins": admins}
 
     def _v2_vault_owner_call(self, method, tail, count, member, username):
         """
@@ -1851,6 +2153,12 @@ class SyncServer(ThreadingHTTPServer):
     """
 
     ssl_context = None
+    tls_cert = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.started_at = utc_now()
+        self.recent_log = collections.deque(maxlen=RECENT_LOG_LINES)
 
     def finish_request(self, request, client_address):
         if self.ssl_context is not None:
@@ -1909,6 +2217,35 @@ class SyncServer(ThreadingHTTPServer):
         if request.fileno() == -1:       # handed to TLS and ended already
             return
         self._end_gracefully(request)
+
+
+def admin_add_command(name: str) -> str:
+    """What makes ``name`` an admin, typed on this server."""
+    if os.name == "nt":
+        return (f'"C:\\Program Files\\SecretSpace Server\\'
+                f'SecretSpace-Server-Setup.exe" admin add {name}')
+    return f"sudo secretspace-setup admin add {name}"
+
+
+def certificate_facts(path: str) -> dict:
+    """The server certificate's expiry and SHA-256, for the admin's Status."""
+    facts = {}
+    try:
+        with open(path, encoding="ascii") as f:
+            pem = f.read()
+        der = ssl.PEM_cert_to_DER_cert(pem)
+        facts["sha256"] = hashlib.sha256(der).hexdigest()
+    except (OSError, ValueError):
+        return facts
+    try:
+        # The only standard-library reader of a certificate's dates.
+        decoded = ssl._ssl._test_decode_cert(path)
+        expires = ssl.cert_time_to_seconds(decoded["notAfter"])
+        facts["expires"] = datetime.fromtimestamp(
+            expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        pass
+    return facts
 
 
 def tls_context(cert: str, key: str) -> ssl.SSLContext:
@@ -2008,6 +2345,7 @@ def main(argv=None):
     if cert:
         try:
             httpd.ssl_context = tls_context(cert, key)
+            httpd.tls_cert = cert
         except (OSError, ssl.SSLError) as e:
             sys.exit(f"Cannot use the TLS certificate {cert} with the key "
                      f"{key}: {e}. Make them again with the setup's `tls` "
