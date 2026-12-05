@@ -217,7 +217,8 @@ def test_public_key_lookup_gives_both_keys_and_the_servers_spelling(server, alic
                                      token=session)
     assert status == 200
     assert body == {"username": "Carol", "public_key": b64(carol.public_key),
-                    "signing_key": ""}
+                    "signing_key": "", "mlkem_public": "", "mldsa_public": "",
+                    "pq_sig": "", "pq_sig_mldsa": ""}
 
 
 def test_public_key_lookup_carries_the_signing_key_when_there_is_one(server, alice):
