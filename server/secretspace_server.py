@@ -358,6 +358,18 @@ def _wrapped_key(value, what: str) -> str:
     raise V2Error(400, f"{what} has the wrong length.")
 
 
+
+def _wrap_kind(stored: str) -> str:
+    """How a member's vault key is wrapped, told by its length alone:
+    "pq" (hybrid, wrap version 3), "classic", or "" when there is none."""
+    if not stored:
+        return ""
+    try:
+        size = len(base64.b64decode(stored))
+    except Exception:
+        return ""
+    return "pq" if size == WRAPPED_KEY_LEN_PQ else "classic"
+
 #: An account's post-quantum public keys and the two signatures that vouch
 #: for them, as the client sends them (PUT /v2/me/pq-keys or at sign-up):
 #: an ML-KEM-768 key (to wrap vault keys to), an ML-DSA-65 key, an Ed25519
@@ -1091,7 +1103,8 @@ class AccountStore:
                      "added_by": m.get("added_by", ""),
                      "added_at": m.get("added_at", ""),
                      "format": self.account_format(
-                         self._read_json(self._account_path(name)))}
+                         self._read_json(self._account_path(name))),
+                     "wrap": _wrap_kind(m.get("wrapped_key", ""))}
                     for name, m in sorted(members.get("members", {}).items(),
                                           key=lambda kv: kv[0].lower())]}
 

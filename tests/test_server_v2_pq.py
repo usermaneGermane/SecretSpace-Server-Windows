@@ -300,6 +300,7 @@ def test_rotate_for_fifty_members_with_hybrid_wraps_fits(server, alice):
         names.append(name)
     _, _, listed = members(server, session, vid)
     assert len(listed["members"]) == limit
+    assert [m["wrap"] for m in listed["members"]].count("pq") == limit - 1
     body = rotate_body(vid, names, revision=0)
     body["wrapped_keys"] = {name: hybrid_wrap() for name in names}
     body["key_sigs"] = {name: b64(os.urandom(64)) for name in names}
@@ -310,3 +311,11 @@ def test_rotate_for_fifty_members_with_hybrid_wraps_fits(server, alice):
     found = [v for v in me(server, session)["vaults"] if v["id"] == vid]
     assert found[0]["wrapped_key"] == body["wrapped_keys"]["alice"]
     assert found[0]["key_generation"] == 1
+
+
+def test_members_tells_each_wrap_kind():
+    from secretspace_server import _wrap_kind, WRAPPED_KEY_LEN, WRAPPED_KEY_LEN_PQ
+    import base64 as _b
+    assert _wrap_kind(_b.b64encode(bytes([3]) + bytes(WRAPPED_KEY_LEN_PQ - 1)).decode()) == "pq"
+    assert _wrap_kind(_b.b64encode(bytes(WRAPPED_KEY_LEN)).decode()) == "classic"
+    assert _wrap_kind("") == ""
