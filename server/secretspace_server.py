@@ -408,6 +408,26 @@ def _key_sig(value):
     return _b64(_unb64(value, "The key's signature", KEY_SIG_LEN))
 
 
+#: Beside it, from post-quantum step 2 on, an ML-DSA-65 signature by the
+#: signer's post-quantum key over the same message (3309 bytes), so the key
+#: stays vouched for once a quantum computer could forge Ed25519. Optional;
+#: the server only checks the length, the devices check the signature.
+KEY_SIG_PQ_LEN = 3309
+
+
+def _key_sig_pq(value, key_sig: str):
+    """An optional post-quantum key signature as stored ("" when none came).
+    It only ever stands next to a classic one (``key_sig``)."""
+    if value is None or value == "":
+        return ""
+    sig = _b64(_unb64(value, "The key's post-quantum signature",
+                      KEY_SIG_PQ_LEN))
+    if not key_sig:
+        raise V2Error(400, "A post-quantum signature needs the key's "
+                           "signature beside it.")
+    return sig
+
+
 #: A vault's name arrives sealed under the vault's key, so the server cannot
 #: read it: a nonce, the name (up to 200 bytes) and a tag.
 MIN_SEALED_NAME = 12 + 1 + 16
@@ -779,6 +799,7 @@ class AccountStore:
             view["wrapped_key"] = member.get("wrapped_key", "")
             view["key_sig"] = member.get("key_sig", "")
             view["key_signer"] = member.get("key_signer", "")
+            view["key_sig_pq"] = member.get("key_sig_pq", "")
         return view
 
     def me(self, username: str) -> dict:
@@ -1024,6 +1045,7 @@ class AccountStore:
         name = self._sealed_name(body)
         wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
         key_sig = _key_sig(body.get("key_sig"))
+        key_sig_pq = _key_sig_pq(body.get("key_sig_pq"), key_sig)
         with _lock:
             record = self.account(username)
             mine = list(record.get("vaults", []))
@@ -1040,6 +1062,7 @@ class AccountStore:
                 "created_by": username, "name": name, "key_generation": 0,
                 "members": {username: {"role": "owner", "wrapped_key": wrapped,
                                        "key_sig": key_sig,
+                                       "key_sig_pq": key_sig_pq,
                                        "key_signer": username}}})
             record["vaults"] = mine + [vault_id]
             self._write_json(self._account_path(username), record)
@@ -1178,6 +1201,7 @@ class AccountStore:
                 return {"username": who, "role": role, "added": False}
             wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
             key_sig = _key_sig(body.get("key_sig"))
+            key_sig_pq = _key_sig_pq(body.get("key_sig_pq"), key_sig)
             if self.vault_format(members) > self.account_format(target):
                 raise V2Error(409, f"“{who}” has to update SecretSpace and "
                                    "unlock their account once before they "
@@ -1189,7 +1213,8 @@ class AccountStore:
             if len(listed) >= MAX_VAULTS_LISTED:
                 raise V2Error(409, f"“{who}” is in too many vaults already.")
             people[who] = {"role": role, "wrapped_key": wrapped,
-                           "key_sig": key_sig, "key_signer": actor,
+                           "key_sig": key_sig, "key_sig_pq": key_sig_pq,
+                           "key_signer": actor,
                            "added_by": actor, "added_at": utc_now()}
             self._write_json(self._members_path(vault_id), members)
             target["vaults"] = listed + [vault_id]
@@ -1257,6 +1282,13 @@ class AccountStore:
                 raise V2Error(400, "The keys' signatures do not match the "
                                    "members who stay.")
             sigs = {name: _key_sig(sigs.get(name)) for name in staying}
+            sigs_pq = body.get("key_sigs_pq") or {}
+            if not isinstance(sigs_pq, dict) or \
+                    (sigs_pq and sorted(sigs_pq) != sorted(staying)):
+                raise V2Error(400, "The keys' post-quantum signatures do not "
+                                   "match the members who stay.")
+            sigs_pq = {name: _key_sig_pq(sigs_pq.get(name), sigs[name])
+                       for name in staying}
             name = self._sealed_name(body)
 
             current = int(self.vaults.meta(vault_id)["revision"])
@@ -1285,6 +1317,8 @@ class AccountStore:
             for each in staying:
                 people[each]["wrapped_key"] = clean[each]
                 people[each]["key_sig"] = sigs[each]
+                # Never an old ML-DSA signature beside a new key.
+                people[each]["key_sig_pq"] = sigs_pq[each]
                 people[each]["key_signer"] = actor
             members["key_generation"] = generation
             members["name"] = name
@@ -1303,12 +1337,52 @@ class AccountStore:
         sig = _key_sig(body.get("key_sig"))
         if not sig:
             raise V2Error(400, "The key's signature is missing.")
+        sig_pq = _key_sig_pq(body.get("key_sig_pq"), sig)
         with _lock:
             members = self._shared(vault_id)
             entry = members.get("members", {}).get(username)
             if entry.get("key_sig"):
                 raise V2Error(409, "This key is signed already.")
             entry["key_sig"], entry["key_signer"] = sig, username
+            entry["key_sig_pq"] = sig_pq
+            self._write_json(self._members_path(vault_id), members)
+
+    def set_key_sig_pq(self, username: str, vault_id: str, body: dict) -> None:
+        """
+        The post-quantum signature for a wrapped key that has only its
+        classic one (post-quantum step 2a, back-fill): only from the account
+        that signed that key (its ``key_signer``), and only once -- the same
+        signature again is fine, a different one is refused. The server
+        cannot check it; a device that cannot verify it refuses the key.
+        """
+        name = body.get("member")
+        if not isinstance(name, str) or not name:
+            raise V2Error(400, "The member is missing.")
+        sig_pq = body.get("key_sig_pq")
+        if sig_pq is None or sig_pq == "":
+            raise V2Error(400, "The key's post-quantum signature is missing.")
+        sig_pq = _b64(_unb64(sig_pq, "The key's post-quantum signature",
+                             KEY_SIG_PQ_LEN))
+        with _lock:
+            members = self._shared(vault_id)
+            people = members.get("members", {})
+            found = [n for n in people if n.lower() == name.lower()]
+            if not found:
+                raise V2Error(404, "That account is not a member of this "
+                                   "vault.")
+            entry = people[found[0]]
+            if entry.get("key_signer") != username:
+                raise V2Error(403, "Only the account that signed this key can "
+                                   "add its post-quantum signature.")
+            if not entry.get("key_sig"):
+                raise V2Error(409, "This key has no signature to stand "
+                                   "beside.")
+            if entry.get("key_sig_pq"):
+                if entry["key_sig_pq"] == sig_pq:
+                    return
+                raise V2Error(409, "This key has a post-quantum signature "
+                                   "already.")
+            entry["key_sig_pq"] = sig_pq
             self._write_json(self._members_path(vault_id), members)
 
     def key_generation(self, vault_id: str) -> int:
@@ -1604,13 +1678,16 @@ class Handler(BaseHTTPRequestHandler):
             # "admin" = the server admin API (Linux 2.5.0 / Windows 2.4.0).
             # "pq1" = post-quantum account keys (PUT /v2/me/pq-keys) and
             # post-quantum wrapped vault keys (Linux 2.6.0 / Windows 2.5.0).
+            # "pq2" = an ML-DSA signature beside each vault key's Ed25519 one
+            # (key_sig_pq, POST .../key-sig-pq) (Linux 2.7.0 / Windows 2.6.0).
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
                                     "api": [1, 2],
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
-                                                 "format-2", "admin", "pq1"]})
+                                                 "format-2", "admin", "pq1",
+                                                 "pq2"]})
         if self._refused():
             return None
         if self._is_v2():
@@ -1921,7 +1998,8 @@ class Handler(BaseHTTPRequestHandler):
             # Not a member and no such vault answer alike, so a guess at an
             # id learns nothing.
             if role is None or tail not in ("", "meta", "name", "members",
-                                            "rotate", "log", "key-sig"):
+                                            "rotate", "log", "key-sig",
+                                            "key-sig-pq"):
                 return self._error(404, "No such vault.")
             if len(parts) == 4 and tail != "members":
                 return self._error(404, "No such endpoint.")
@@ -2112,11 +2190,19 @@ class Handler(BaseHTTPRequestHandler):
             accounts.set_key_sig(actor, vault_id, body)
             return self._send(200, {})
 
+        def key_sig_pq(accounts, vault_id, actor, address, body):
+            accounts.set_key_sig_pq(actor, vault_id, body)
+            return self._send(200, {})
+
         if (method, tail, count) == ("GET", "log", 3):
             return {"run": log, "anyone": False}
         if (method, tail, count) == ("PUT", "key-sig", 3):
             return {"run": body_then(key_sig), "anyone": True}
-        if tail in ("name", "rotate", "log", "key-sig") or method == "DELETE" \
+        # Any member may call it; set_key_sig_pq lets only the key's signer.
+        if (method, tail, count) == ("POST", "key-sig-pq", 3):
+            return {"run": body_then(key_sig_pq), "anyone": True}
+        if tail in ("name", "rotate", "log", "key-sig", "key-sig-pq") \
+                or method == "DELETE" \
                 or (tail == "members" and (count == 4 or method != "GET")):
             return {"run": lambda *a: self._error(404, "No such endpoint."),
                     "anyone": True}
