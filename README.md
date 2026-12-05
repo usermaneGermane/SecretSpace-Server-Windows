@@ -749,10 +749,13 @@ Windows and Linux apps, side by side with them:
   app; the window then says the server is too old.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
-- **Post-quantum protection** needs Windows 4.15 and server 2.6.0 (Linux) /
-  2.5.0 (Windows). Turn it on only when every device of the account has an
-  app that has it: an older app cannot open a vault key wrapped
-  post-quantum. Older servers keep working; the switch then stays off.
+- **Post-quantum protection** needs server 2.6.0 (Linux) / 2.5.0 (Windows)
+  and Windows 4.15, Linux 2.13, Android 1.1 or iPhone 0.2.1 (iOS 26). Turn
+  it on only when every device of the account has an app that has it: an
+  older app cannot open a vault key wrapped post-quantum. Older servers keep
+  working; the switch then stays off. Post-quantum signatures on vault keys
+  need server 2.7.0 (Linux) / 2.6.0 (Windows) and Windows 4.16; an app
+  without them still accepts the key by its classic signature.
 <!-- compatibility:end -->
 
 ## Versions

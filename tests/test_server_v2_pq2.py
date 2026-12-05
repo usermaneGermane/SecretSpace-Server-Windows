@@ -560,3 +560,26 @@ def test_back_fill_writes_no_audit_line_like_set_key_sig(server, signed):
     post_sig_pq(server, t.sa, t.vid, {"member": "bob", "key_sig_pq": sig_pq()})
     _, _, after = server.request("GET", f"/v2/vaults/{t.vid}/log", token=t.sa)
     assert after == before
+
+
+def test_members_shows_a_copy_only_to_the_account_that_signed_it():
+    store = secretspace_server.AccountStore.__new__(secretspace_server.AccountStore)
+    data = {"key_generation": 1, "members": {
+        "alice": {"role": "owner", "wrapped_key": "WA", "key_sig": "SA", "key_signer": "alice"},
+        "bob": {"role": "editor", "wrapped_key": "WB", "key_sig": "SB", "key_signer": "Alice",
+                "key_sig_pq": "PB"},
+        "carol": {"role": "reader", "wrapped_key": "WC", "key_sig": "", "key_signer": "alice"},
+        "dave": {"role": "reader", "wrapped_key": "WD", "key_sig": "SD", "key_signer": "bob"}}}
+    store._read_json = lambda path: data if path == "M" else None
+    store._members_path = lambda vid: "M"
+    store._account_path = lambda name: "A"
+    store.vault_format = lambda m: 2
+    store.account_format = lambda r: 2
+    seen = {m["username"]: m for m in store.members("v", "alice")["members"]}
+    assert seen["alice"]["signed"] == {"wrapped_key": "WA", "key_sig": "SA", "key_sig_pq": ""}
+    assert seen["bob"]["signed"] == {"wrapped_key": "WB", "key_sig": "SB", "key_sig_pq": "PB"}
+    assert "signed" not in seen["carol"]          # no Ed25519 signature: nothing to add to
+    assert "signed" not in seen["dave"]           # signed by someone else
+    as_bob = {m["username"]: m for m in store.members("v", "bob")["members"]}
+    assert [n for n, m in as_bob.items() if "signed" in m] == ["dave"]
+    assert all("signed" not in m for m in store.members("v")["members"])

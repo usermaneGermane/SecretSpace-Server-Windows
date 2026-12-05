@@ -1116,20 +1116,36 @@ class AccountStore:
         return [n for n, m in members.get("members", {}).items()
                 if m.get("role") == "owner"]
 
-    def members(self, vault_id: str) -> dict:
-        """Who is in a vault -- every member may know."""
+    def members(self, vault_id: str, caller: str = "") -> dict:
+        """
+        Who is in a vault -- every member may know. The wrapped keys stay
+        out, except that the account that signed a member's copy also gets
+        that copy and its signatures back (``signed``): it made them, so
+        nothing new is told, and it lets that device add a post-quantum
+        signature to the copies it signed before (DESIGN-PQC.md §11).
+        """
         members = self._read_json(self._members_path(vault_id)) or {}
+        me = (caller or "").lower()
+
+        def line(name, m):
+            view = {"username": name, "role": m.get("role", "owner"),
+                    "added_by": m.get("added_by", ""),
+                    "added_at": m.get("added_at", ""),
+                    "format": self.account_format(
+                        self._read_json(self._account_path(name))),
+                    "wrap": _wrap_kind(m.get("wrapped_key", ""))}
+            signer = str(m.get("key_signer", "") or "")
+            if me and signer.lower() == me and m.get("key_sig"):
+                view["signed"] = {"wrapped_key": m.get("wrapped_key", ""),
+                                  "key_sig": m.get("key_sig", ""),
+                                  "key_sig_pq": m.get("key_sig_pq", "")}
+            return view
+
         return {"key_generation": int(members.get("key_generation", 0)),
                 "format": self.vault_format(members),
-                "members": [
-                    {"username": name, "role": m.get("role", "owner"),
-                     "added_by": m.get("added_by", ""),
-                     "added_at": m.get("added_at", ""),
-                     "format": self.account_format(
-                         self._read_json(self._account_path(name))),
-                     "wrap": _wrap_kind(m.get("wrapped_key", ""))}
-                    for name, m in sorted(members.get("members", {}).items(),
-                                          key=lambda kv: kv[0].lower())]}
+                "members": [line(name, m) for name, m in
+                            sorted(members.get("members", {}).items(),
+                                   key=lambda kv: kv[0].lower())]}
 
     # -- the format of a vault ------------------------------------------------
     # A vault is converted (format 2) once it has been stored in the new
@@ -2012,7 +2028,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "do that.")
                 return owners_only["run"](accounts, vault_id, username, address)
             if tail == "members" and method == "GET" and len(parts) == 3:
-                return self._send(200, accounts.members(vault_id))
+                return self._send(200, accounts.members(vault_id, username))
             if method == "GET" and tail in ("", "meta") and len(parts) <= 3:
                 return self._send_blob(accounts.vaults, vault_id, tail)
             if method == "PUT" and not tail:
