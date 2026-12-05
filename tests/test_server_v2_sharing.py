@@ -217,7 +217,8 @@ def test_public_key_lookup_gives_both_keys_and_the_servers_spelling(server, alic
                                      token=session)
     assert status == 200
     assert body == {"username": "Carol", "public_key": b64(carol.public_key),
-                    "signing_key": ""}
+                    "signing_key": "", "mlkem_public": "", "mldsa_public": "",
+                    "pq_sig": "", "pq_sig_mldsa": ""}
 
 
 def test_public_key_lookup_carries_the_signing_key_when_there_is_one(server, alice):
@@ -439,7 +440,8 @@ def test_the_members_list_is_sorted_and_says_who_added_whom(server, team):
         ("Carol", "reader", "alice")]
     assert all(m["added_at"].endswith("Z") for m in body["members"][1:])
     assert set(body["members"][0]) == {"username", "role", "added_by", "added_at",
-                                       "format"}
+                                       "format", "wrap"}
+    assert all(m["wrap"] == "classic" for m in body["members"])
 
 
 def test_every_member_may_read_the_members_list_but_it_holds_no_keys(server, team):

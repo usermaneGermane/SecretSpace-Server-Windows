@@ -411,6 +411,29 @@ apps, and `PASSMAN_HOST` / `PASSMAN_PORT` / `PASSMAN_TOKEN` in the
 environment or an older settings file. They will go together with the 2.x
 routes in a later major version.
 
+### Post-quantum keys (2.5.0)
+
+The first step towards protecting shared vaults against a future quantum
+computer. The server does no post-quantum maths: it checks lengths, stores
+the values and hands them back. The devices make and check everything.
+
+- `PUT /v2/me/pq-keys` stores the account's **ML-KEM-768** public key (1184
+  bytes), its **ML-DSA-65** public key (1952 bytes), an Ed25519 signature
+  over both by the account's signing key (64 bytes) and an ML-DSA-65
+  signature over the same (3309 bytes). They may also come at sign-up, all
+  four or none. **Set once**, like the signing key: the same values again
+  change nothing, different ones are refused (**409**). The server does not
+  check the signatures; a contact's device does, against the signing key it
+  already trusts, so a server that swaps the keys is caught.
+- `GET /v2/me` and `GET /v2/accounts/<user>/public-key` return the four
+  fields, `""` while the account has none.
+- A **wrapped vault key** (at vault create, add member and `rotate`) is
+  either classic, 93 bytes, or **hybrid** (X25519 + ML-KEM-768), 1181 bytes
+  starting with the byte 3. Any other length is refused (**400**). One
+  vault may hold both kinds at once. A rotate for 50 members with hybrid
+  keys is about 100 KB, far under the 8 MiB body limit.
+- `/health` lists the feature `"pq1"`.
+
 ### API v2: accounts
 
 Server **2.0** adds accounts for SecretSpace 3 (Windows 3.0.0, Linux
@@ -428,7 +451,7 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/accounts` | POST | the server's **token**, as the sign-up code | make an account (and its personal vault) |
 | `/v2/login` | POST | anyone | Login Key → a session, valid 12 hours. After 10 wrong tries in 15 minutes the name is paused for a minute |
 | `/v2/logout` | POST | session | end this session |
-| `/v2/me` | GET | session | the account: public key, signing key, `can_recover` (whether a recovery proof is stored), keyset, recovery copy, its vaults (each with its role, key generation and member count) |
+| `/v2/me` | GET | session | the account: public key, signing key, post-quantum keys (`mlkem_public`, `mldsa_public`, `pq_sig`, `pq_sig_mldsa`; `""` until set), `can_recover` (whether a recovery proof is stored), keyset, recovery copy, its vaults (each with its role, key generation and member count) |
 | `/v2/me/keyset` | PUT | session | a new master password: new keyset and Login Key; every other session of the account ends |
 | `/v2/vaults/<id>` | GET / PUT | session, member | the vault blob, as `/vault/<user>` (PUT: owner or editor; it must be a PMV3 file naming this vault) |
 | `/v2/vaults/<id>/meta` | GET | session, member | its metadata |
@@ -436,7 +459,8 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/vaults/<id>/name` | PUT | session, owner | change the vault's name (not for the personal vault) |
 | `/v2/vaults/<id>` | DELETE | session, owner | delete the vault (not the personal one, which goes with the account); it disappears for every member |
 | `/v2/me/signing-key` | PUT | session | set the public key the account signs its changes with: `{signing_key}`, 32 bytes in base64. Once only: the same key again is **200**, another one **409**, a wrong length **400** |
-| `/v2/accounts/<user>/public-key` | GET | session | another account's public key and signing key, and its name as the server spells it (the lookup ignores letter case). **404** for an unknown name |
+| `/v2/me/pq-keys` | PUT | session | set the account's post-quantum keys: `{mlkem_public, mldsa_public, pq_sig, pq_sig_mldsa}`, 1184, 1952, 64 and 3309 bytes in base64. Once only: the same four again are **200**, any other **409**, a wrong length or a missing field **400** (see *Post-quantum keys* below) |
+| `/v2/accounts/<user>/public-key` | GET | session | another account's public key and signing key, and its name as the server spells it (the lookup ignores letter case). **404** for an unknown name. From 2.6.0 (Linux) / 2.5.0 (Windows) also its post-quantum keys (`""` until set) |
 | `/v2/recovery/<user>` | GET | anyone | the account's recovery copy: `{username, recovery}`, with the name as the server spells it (the lookup ignores letter case). A name with no account, or a disabled one, gets a made-up, stable copy of the same shape. **400** for an invalid name |
 | `/v2/recovery` | POST | anyone | recover the account: `{username, recovery_proof, login_key, keyset, recovery}`. **200** with the right proof; **401** for a wrong proof, an unknown name or a disabled account (the same message); **409** when the account has no proof stored yet; **400** for a bad input (a proof or Login Key that is not 32 bytes, a keyset that is a recovery copy or the other way round); **429** when the name is paused |
 | `/v2/me/recovery-proof` | PUT | session | store the recovery proof (hashed): `{recovery_proof}`, 32 bytes in base64. Once only: the same proof again is **200**, another one **409**, a wrong length or bad base64 **400** |
@@ -702,6 +726,10 @@ Windows and Linux apps, side by side with them:
   app; the window then says the server is too old.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
+- **Post-quantum protection** needs Windows 4.15 and server 2.6.0 (Linux) /
+  2.5.0 (Windows). Turn it on only when every device of the account has an
+  app that has it: an older app cannot open a vault key wrapped
+  post-quantum. Older servers keep working; the switch then stays off.
 <!-- compatibility:end -->
 
 ## Versions
