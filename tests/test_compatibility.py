@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-SECTION_SHA256 = "5234fbb8b70df8c5bdd2466bba7a917535475765bffae13af6563355d1371bd6"
+SECTION_SHA256 = "9e24146ab366612c5a0a82fa920b8ec873142e4fd8c6a785323c082dee8f61ed"
 
 
 def _root():

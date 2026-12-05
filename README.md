@@ -434,6 +434,28 @@ the values and hands them back. The devices make and check everything.
   keys is about 100 KB, far under the 8 MiB body limit.
 - `/health` lists the feature `"pq1"`.
 
+### Post-quantum signatures (2.6.0)
+
+Step 2a: every wrapped vault key may carry, beside its Ed25519 signature
+(`key_sig`), an **ML-DSA-65** signature by the same signer over the same
+message (`key_sig_pq`, 3309 bytes). The server only checks the length; the
+devices verify it.
+
+- `key_sig_pq` comes with `key_sig` at vault create and add member, as
+  `key_sigs_pq` (keyed like `key_sigs`, optional) in `rotate`, and in
+  `PUT /v2/vaults/<id>/key-sig`. `""` or absent means none. One without a
+  `key_sig` beside it is refused (**400**).
+- `/v2/me` returns `key_sig_pq` with each vault, next to `key_sig` and
+  `key_signer` (`""` when there is none).
+- **No stale signatures:** whenever a member's wrapped key or `key_sig` is
+  replaced, `key_sig_pq` becomes the one sent with it, or `""`. A rotate from
+  an older app therefore leaves no ML-DSA signature over an old key.
+- `POST /v2/vaults/<id>/key-sig-pq` lets the key's signer add the ML-DSA
+  signature to a key signed before (back-fill), once.
+- A rotate for 50 members with hybrid keys and both signatures is about
+  300 KB, far under the 8 MiB body limit.
+- `/health` lists the feature `"pq2"`.
+
 ### API v2: accounts
 
 Server **2.0** adds accounts for SecretSpace 3 (Windows 3.0.0, Linux
@@ -470,7 +492,8 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/vaults/<id>/members/<user>` | DELETE | session, yourself | leave the vault. **409** for its only owner. Anyone else is removed with `rotate` (an owner who tries this gets **400**) |
 | `/v2/vaults/<id>/rotate` | POST | session, owner | change the vault's key, and remove members in the same call: `{generation, remove, wrapped_keys, name, blob, revision}` (see below) |
 | `/v2/vaults/<id>/log` | GET | session, owner | the vault's log: `{lines}`, oldest first, the newest 200 |
-| `/v2/vaults/<id>/key-sig` | PUT | session, member | sign the wrapped key you already hold: `{key_sig}`, 64 bytes in base64. Only while that key has no signature (**409** otherwise) |
+| `/v2/vaults/<id>/key-sig` | PUT | session, member | sign the wrapped key you already hold: `{key_sig}`, 64 bytes in base64 (from 2.7.0 (Linux) / 2.6.0 (Windows) optionally with `key_sig_pq`, 3309 bytes). Only while that key has no signature (**409** otherwise) |
+| `/v2/vaults/<id>/key-sig-pq` | POST | session, the key's signer | add the post-quantum signature to a wrapped key that has only its classic one: `{member, key_sig_pq}`, 3309 bytes in base64. Only the account that signed that member's key (`key_signer`), only when the key has a `key_sig`, and only once: the same signature again is **200**, another **409**; **409** too for a key without `key_sig`, **403** for a member who did not sign it, **404** for a name not in the vault, **400** for a wrong length. From 2.7.0 (Linux) / 2.6.0 (Windows) |
 
 Sessions are sent as `Authorization: Bearer <session>`. The server's token
 is not a session and opens no account; a session opens no 2.x vault. A vault
@@ -726,10 +749,13 @@ Windows and Linux apps, side by side with them:
   app; the window then says the server is too old.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
-- **Post-quantum protection** needs Windows 4.15 and server 2.6.0 (Linux) /
-  2.5.0 (Windows). Turn it on only when every device of the account has an
-  app that has it: an older app cannot open a vault key wrapped
-  post-quantum. Older servers keep working; the switch then stays off.
+- **Post-quantum protection** needs server 2.6.0 (Linux) / 2.5.0 (Windows)
+  and Windows 4.15, Linux 2.13, Android 1.1 or iPhone 0.2.1 (iOS 26). Turn
+  it on only when every device of the account has an app that has it: an
+  older app cannot open a vault key wrapped post-quantum. Older servers keep
+  working; the switch then stays off. Post-quantum signatures on vault keys
+  need server 2.7.0 (Linux) / 2.6.0 (Windows) and Windows 4.16; an app
+  without them still accepts the key by its classic signature.
 <!-- compatibility:end -->
 
 ## Versions

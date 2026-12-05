@@ -448,7 +448,13 @@ def test_every_member_may_read_the_members_list_but_it_holds_no_keys(server, tea
     for session in (team.sa, team.sb, team.sc):
         status, _, body = members(server, session, team.vid)
         assert status == 200
-        assert "wrapped_key" not in json.dumps(body)
+        # Only copies the caller signed itself come back (``signed``, for the
+        # post-quantum back-fill); nobody sees a copy someone else signed.
+        for m in body["members"]:
+            if "signed" in m:
+                assert set(m["signed"]) == {"wrapped_key", "key_sig", "key_sig_pq"}
+        others = [m for m in body["members"] if "signed" not in m]
+        assert "wrapped_key" not in json.dumps(others)
 
 
 def test_a_non_member_gets_404_for_the_members_list(server, team, alice):
