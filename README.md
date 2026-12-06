@@ -745,14 +745,16 @@ workflow artifact.
 <!-- compatibility:start (the same text in all five repositories; tests/test_compatibility.py checks it) -->
 ## Compatibility
 
-The apps and the servers each have their own version numbers, and they do
-not line up: Windows 4.5 and Linux 2.4 are the same app. Versions in one row
-belong together, and each needs a server of the version shown **or newer**,
-for Windows or Linux alike.
+**From 5.0 every SecretSpace app and server has the same version number:**
+the same 5.x works together. Before 5.0 the apps and the servers each had
+their own numbers, and they did not line up: Windows 4.5 and Linux 2.4 are
+the same app. Versions in one row belong together, and each needs a server
+of the version shown **or newer**, for Windows or Linux alike.
 
 | Windows app | Linux app | Server | Worth knowing |
 |---|---|---|---|
-| 4.6 and newer | 2.5 and newer | 2.1.0 | keeps what a newer version added to your vaults, even if it does not know it |
+| 5.0 and newer | 5.0 and newer | 5.0.0 | **post-quantum only**: every device and the server on 5.0 |
+| 4.6 – 4.17 | 2.5 – 2.15 | 2.1.0 | keeps what a newer version added to your vaults, even if it does not know it |
 | 4.5 | 2.4 | 2.1.0 | the web address: update every device before you use it |
 | 4.4 | 2.3 | 2.1.0 | |
 | 4.3 | – | 2.1.0 | no Linux release |
@@ -760,12 +762,13 @@ for Windows or Linux alike.
 | 3.x | 1.x | 2.0.0 | the format before it; newer servers keep serving it |
 | 2.x | 0.x | any | one vault file per user; finished |
 
-The Android app has its own numbers too. It uses the same accounts as the
-Windows and Linux apps, side by side with them:
+Before 5.0 the Android app had its own numbers too. It uses the same
+accounts as the Windows and Linux apps, side by side with them:
 
 | Android app | Server | Worth knowing |
 |---|---|---|
-| 0.13 and newer | 2.1.0 | a removed member's copy is deleted right after unlock (from 0.13.3; before, at the next Sync) |
+| 5.0 and newer | 5.0.0 | post-quantum only, like every 5.0 app |
+| 0.13 – 1.3 | 2.1.0 | a removed member's copy is deleted right after unlock (from 0.13.3; before, at the next Sync) |
 | 0.1 – 0.12 | 2.1.0 | a removed member's copy stays, marked; from 0.3 an account can also live on the phone only |
 
 - **Update the server first**, then the apps.
@@ -796,7 +799,15 @@ Windows and Linux apps, side by side with them:
   app; the window then says the server is too old.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
-- **Post-quantum protection** needs server 2.6.0 (Linux) / 2.5.0 (Windows)
+- **SecretSpace 5.0 is post-quantum only.** Server 5.0.0 refuses apps older
+  than 5.0 (they say so and change nothing), and 5.0 apps need server 5.0.0.
+  Update the server and every device together. Each device can go straight
+  to 5.0 from any 4.x / 2.x / Android / iPhone version: it publishes the
+  account's post-quantum keys, adds the signatures and seals, and an owner's
+  device gives every vault still protected the classic way a new key by
+  itself. Accounts must have post-quantum keys to receive a shared vault.
+  The iPhone app needs iOS 26 for every vault except the personal one.
+- **Post-quantum protection** (before 5.0) needed server 2.6.0 (Linux) / 2.5.0 (Windows)
   and Windows 4.15, Linux 2.13, Android 1.1 or iPhone 0.2.1 (iOS 26). Turn
   it on only when every device of the account has an app that has it: an
   older app cannot open a vault key wrapped post-quantum. Older servers keep
