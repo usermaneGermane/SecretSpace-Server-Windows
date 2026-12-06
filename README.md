@@ -358,7 +358,8 @@ HTTP, `tls` again makes a new certificate (every device then needs it).
 Every route but `/health` needs `Authorization: Bearer <token>`.
 An app says what it is in `X-SecretSpace-Client: windows/4.7.0`; one older
 than `min_client` gets `426` with the reason. An app that sends no such header
-(before Windows 4.7 / Linux 2.6) is served as before.
+(before Windows 4.7 / Linux 2.6) is not refused this way. From 5.0.0,
+`min_client` is 5.0.0 for every kind of app (see "SecretSpace Server 5.0").
 
 | Route | Method | Purpose |
 | --- | --- | --- |
@@ -456,6 +457,52 @@ devices verify it.
   300 KB, far under the 8 MiB body limit.
 - `/health` lists the feature `"pq2"`.
 
+### SecretSpace Server 5.0: post-quantum only (5.0.0)
+
+Step 4 of the post-quantum plan. From 5.0 every vault key the server takes
+is wrapped post-quantum and signed with ML-DSA too, so a copy of the server's
+store (or of a backup) made from now on cannot be opened later with a
+quantum computer. All six SecretSpace apps (both clients, both servers,
+Android and iPhone) become 5.0.0 together.
+
+- **Apps 5.0.0 or newer only.** `min_client` is `5.0.0` for `windows`,
+  `linux`, `android` and `ios`. An app that sends its version
+  (`X-SecretSpace-Client`) and is older gets **426**: "This server needs
+  SecretSpace 5.0.0 or newer on this device. Update SecretSpace to 5.0.0 or
+  newer, then sync again. Nothing was changed." Those apps also read
+  `min_client` from `/health` first and stop with the same words before they
+  send anything. An app from before Windows 4.7 / Linux 2.6 sends no version
+  and is not refused up front, but the rules below refuse everything it
+  would write.
+- **Only hybrid wrapped keys are written.** Vault create, add member and
+  `rotate` take only the 1181-byte hybrid wrap (first byte 3). A 93-byte
+  classic one is refused (**400**, "… is not post-quantum. This server needs
+  SecretSpace 5.0 or newer …"). Classic copies already stored are still
+  served, and the members list still marks them `classic`, until the vault
+  gets a new key: a 5.0 app gives it one by itself once every member has
+  post-quantum keys.
+- **`key_sig_pq` with every wrapped key.** Vault create, add member and
+  `PUT /v2/vaults/<id>/key-sig` need both `key_sig` and `key_sig_pq`;
+  `rotate` needs `key_sigs` and `key_sigs_pq` naming exactly the members who
+  stay, none of them empty. **400** otherwise. The back-fill
+  (`POST /v2/vaults/<id>/key-sig-pq`) is unchanged, for keys signed before.
+- **Sign-up carries the four post-quantum fields** (`mlkem_public`,
+  `mldsa_public`, `pq_sig`, `pq_sig_mldsa`); without them it is **400** and
+  no account is made. `PUT /v2/me/pq-keys` stays: an account from before
+  5.0 publishes its keys at its first sync with a 5.0 app.
+- **Sharing needs post-quantum keys.** Adding an account that has none is
+  **409**: "“NAME” has to update SecretSpace to 5.0 and sync once before a
+  vault can be shared with them." Members already in a vault keep their
+  place, and their role can still be changed.
+- `/health` says version `5.0.0` and lists the feature `"pq-only"`; the
+  earlier features stay.
+- **Updating:** update the server and every device to 5.0. A device still
+  on 4.x (Windows), 2.x (Linux), 1.x (Android) or 0.x (iPhone) stops syncing
+  until it is updated; nothing is lost, its vaults stay on the device. A
+  5.0 app that comes straight from any older version works: it reads the
+  classic copies, publishes its keys, adds the missing signatures and
+  upgrades the vaults it owns.
+
 ### API v2: accounts
 
 Server **2.0** adds accounts for SecretSpace 3 (Windows 3.0.0, Linux
@@ -477,7 +524,7 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/me/keyset` | PUT | session | a new master password: new keyset and Login Key; every other session of the account ends |
 | `/v2/vaults/<id>` | GET / PUT | session, member | the vault blob, as `/vault/<user>` (PUT: owner or editor; it must be a PMV3 file naming this vault) |
 | `/v2/vaults/<id>/meta` | GET | session, member | its metadata |
-| `/v2/vaults` | POST | session | make a further vault, owned by the caller (**201**): `{id, name, wrapped_key}`. **400** for a bad id, name or key, **409** if the id is in use, **403** past 50 vaults |
+| `/v2/vaults` | POST | session | make a further vault, owned by the caller (**201**): `{id, name, wrapped_key, key_sig, key_sig_pq}` (from 5.0.0 the hybrid wrap and both signatures are required). **400** for a bad id, name or key, **409** if the id is in use, **403** past 50 vaults |
 | `/v2/vaults/<id>/name` | PUT | session, owner | change the vault's name (not for the personal vault) |
 | `/v2/vaults/<id>` | DELETE | session, owner | delete the vault (not the personal one, which goes with the account); it disappears for every member |
 | `/v2/me/signing-key` | PUT | session | set the public key the account signs its changes with: `{signing_key}`, 32 bytes in base64. Once only: the same key again is **200**, another one **409**, a wrong length **400** |
@@ -488,11 +535,11 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/me/recovery-proof` | PUT | session | store the recovery proof (hashed): `{recovery_proof}`, 32 bytes in base64. Once only: the same proof again is **200**, another one **409**, a wrong length or bad base64 **400** |
 | `/v2/me/recovery` | PUT | session | a new 12-word phrase: `{recovery}`, the keyset sealed under it. **400** if it is not a recovery copy (kdf byte 0); the old phrase then opens nothing |
 | `/v2/vaults/<id>/members` | GET | session, member | who is in the vault: `key_generation` and a list of `{username, role, added_by, added_at}`, sorted by name |
-| `/v2/vaults/<id>/members/<user>` | PUT | session, owner | add a member or change a role: `{role, wrapped_key}`. `role` is `owner`, `editor` or `reader`; `wrapped_key` is needed for a new member and ignored for an existing one. **400** for a bad role or key or for a personal vault, **404** for an unknown account, **403** past 50 members, **409** when it would leave the vault without an owner |
+| `/v2/vaults/<id>/members/<user>` | PUT | session, owner | add a member or change a role: `{role, wrapped_key, key_sig, key_sig_pq}` (from 5.0.0 the hybrid wrap and both signatures are required for a new member, and **409** when that account has no post-quantum keys). `role` is `owner`, `editor` or `reader`; `wrapped_key` is needed for a new member and ignored for an existing one. **400** for a bad role or key or for a personal vault, **404** for an unknown account, **403** past 50 members, **409** when it would leave the vault without an owner |
 | `/v2/vaults/<id>/members/<user>` | DELETE | session, yourself | leave the vault. **409** for its only owner. Anyone else is removed with `rotate` (an owner who tries this gets **400**) |
 | `/v2/vaults/<id>/rotate` | POST | session, owner | change the vault's key, and remove members in the same call: `{generation, remove, wrapped_keys, name, blob, revision}` (see below) |
 | `/v2/vaults/<id>/log` | GET | session, owner | the vault's log: `{lines}`, oldest first, the newest 200 |
-| `/v2/vaults/<id>/key-sig` | PUT | session, member | sign the wrapped key you already hold: `{key_sig}`, 64 bytes in base64 (from 2.7.0 (Linux) / 2.6.0 (Windows) optionally with `key_sig_pq`, 3309 bytes). Only while that key has no signature (**409** otherwise) |
+| `/v2/vaults/<id>/key-sig` | PUT | session, member | sign the wrapped key you already hold: `{key_sig}`, 64 bytes in base64 (from 2.7.0 (Linux) / 2.6.0 (Windows) optionally with `key_sig_pq`, 3309 bytes; required from 5.0.0). Only while that key has no signature (**409** otherwise) |
 | `/v2/vaults/<id>/key-sig-pq` | POST | session, the key's signer | add the post-quantum signature to a wrapped key that has only its classic one: `{member, key_sig_pq}`, 3309 bytes in base64. Only the account that signed that member's key (`key_signer`), only when the key has a `key_sig`, and only once: the same signature again is **200**, another **409**; **409** too for a key without `key_sig`, **403** for a member who did not sign it, **404** for a name not in the vault, **400** for a wrong length. From 2.7.0 (Linux) / 2.6.0 (Windows) |
 
 Sessions are sent as `Authorization: Bearer <session>`. The server's token
@@ -763,8 +810,10 @@ Windows and Linux apps, side by side with them:
 The Windows server has its own version, in `server/version.py`, and each
 release is tagged `v<version>`. It started at 1.0.0 when the repositories
 were split; an installed server from before then says 2.2.0 under Settings →
-Apps, and the 1.0.0 installer upgrades it just the same. The version is
-separate from the app's and from the Linux server's.
+Apps, and the 1.0.0 installer upgrades it just the same. Up to 2.6.0 the
+version was separate from the apps' and from the Linux server's; from 5.0.0
+on, all six SecretSpace apps (both clients, both servers, Android and
+iPhone) share one version number.
 
 ## Project layout
 

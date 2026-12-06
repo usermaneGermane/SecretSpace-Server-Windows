@@ -14,7 +14,8 @@ import pytest
 # First: it puts server/ on the path, and brings the running-server fixture.
 from test_server_http import TOKEN, VAULT_1, server  # noqa: F401  (fixture)
 from test_server_v2 import (Account, alice, b64, put_vault,  # noqa: F401
-                            session_for, signup, vault_blob)
+                            session_for, signup, vault_blob, hybrid_wrap,
+                            key_sig, key_sig_pq)
 import secretspace_server                                           # noqa: E402
 
 
@@ -26,13 +27,15 @@ def sealed_name(size: int = 40) -> str:
     return b64(os.urandom(size))
 
 
-def wrapped_key(size: int = secretspace_server.WRAPPED_KEY_LEN) -> str:
-    return b64(os.urandom(size))
+def wrapped_key(size: int = None) -> str:
+    """A 5.0 wrapped key (hybrid), or random bytes of ``size``."""
+    return hybrid_wrap() if size is None else b64(os.urandom(size))
 
 
 def create_body(vault_id=None, **changes):
     body = {"id": vault_id or new_id(), "name": sealed_name(),
-            "wrapped_key": wrapped_key()}
+            "wrapped_key": wrapped_key(), "key_sig": key_sig(),
+            "key_sig_pq": key_sig_pq()}
     body.update(changes)
     return body
 
@@ -75,7 +78,8 @@ def bob(server):
 def test_health_says_the_server_has_vaults(server):
     _, _, body = server.request("GET", "/health", token=None)
     assert body["features"] == ["vaults", "sharing", "recovery", "signed-keys",
-                                "format-2", "admin", "pq1", "pq2"]
+                                "format-2", "admin", "pq1", "pq2",
+                                "pq-only"]
 
 
 # --- create --------------------------------------------------------------------
@@ -87,7 +91,8 @@ def test_a_vault_is_made_and_the_owner_is_told_about_it(server, alice):
     assert view == {"id": sent["id"], "kind": "shared", "role": "owner",
                     "revision": 0, "key_generation": 0, "members": 1,
                     "name": sent["name"], "wrapped_key": sent["wrapped_key"],
-                    "key_sig": "", "key_signer": "alice", "key_sig_pq": ""}
+                    "key_sig": sent["key_sig"], "key_signer": "alice",
+                    "key_sig_pq": sent["key_sig_pq"]}
 
 
 def test_me_lists_the_personal_vault_first_then_the_others(server, alice):

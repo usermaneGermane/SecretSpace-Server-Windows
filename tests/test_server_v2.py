@@ -32,6 +32,59 @@ def keyset_blob(salt: bytes = None, kdf: int = 1, memory_kib: int = 65536,
     return b64(header + os.urandom(12) + os.urandom(80))
 
 
+# --- SecretSpace 5.0: post-quantum only -------------------------------------------
+# The server checks only lengths (and a wrap's version byte), so these are
+# random bytes of the right shape, as everywhere else in these tests.
+
+#: An account's four post-quantum fields and their sizes (DESIGN-PQC.md §3).
+PQ_SIZES = {"mlkem_public": 1184, "mldsa_public": 1952, "pq_sig": 64,
+            "pq_sig_mldsa": 3309}
+
+
+def pq_fields() -> dict:
+    """The four post-quantum fields a 5.0 sign-up (or PUT /v2/me/pq-keys)
+    carries."""
+    return {field: b64(os.urandom(size)) for field, size in PQ_SIZES.items()}
+
+
+def hybrid_wrap(version: int = 3) -> str:
+    """A post-quantum (hybrid) wrapped vault key: 1181 bytes, byte 3 first."""
+    return b64(bytes([version]) +
+               os.urandom(secretspace_server.WRAPPED_KEY_LEN_PQ - 1))
+
+
+def classic_wrap() -> str:
+    """A wrapped vault key as apps before 5.0 wrote it (93 bytes)."""
+    return b64(os.urandom(secretspace_server.WRAPPED_KEY_LEN))
+
+
+def key_sig() -> str:
+    """An Ed25519 key signature (64 bytes)."""
+    return b64(os.urandom(secretspace_server.KEY_SIG_LEN))
+
+
+def key_sig_pq() -> str:
+    """An ML-DSA-65 key signature (3309 bytes)."""
+    return b64(os.urandom(secretspace_server.KEY_SIG_PQ_LEN))
+
+
+def account_path(server, name: str) -> str:
+    return os.path.join(server.store.root, "_v2", "accounts",
+                        name.lower() + ".json")
+
+
+def strip_pq(server, name: str) -> None:
+    """Make ``name`` an account from before 5.0: no post-quantum keys yet
+    (it publishes them at its first 5.0 sync, PUT /v2/me/pq-keys)."""
+    path = account_path(server, name)
+    with open(path, encoding="utf-8") as f:
+        record = json.load(f)
+    for field in PQ_SIZES:
+        record.pop(field, None)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+
+
 def vault_blob(vault_id: str, generation: int = 0) -> str:
     """Shaped like account_crypto.encrypt_vault."""
     header = struct.pack(">4sB16sI", b"PMV3", 1, bytes.fromhex(vault_id),
@@ -51,14 +104,16 @@ class Account:
                                     lanes=0)
         self.public_key = os.urandom(32)
         self.vault = os.urandom(16).hex()
+        self.pq = pq_fields()
 
     def signup_body(self, **changes):
+        """A change of None leaves that key out."""
         body = {"username": self.username, "login_key": b64(self.login_key),
                 "keyset": self.keyset, "recovery": self.recovery,
                 "public_key": b64(self.public_key),
-                "personal_vault": self.vault}
+                "personal_vault": self.vault, **self.pq}
         body.update(changes)
-        return body
+        return {k: v for k, v in body.items() if v is not None}
 
 
 def signup(server, account, token=TOKEN, **changes):

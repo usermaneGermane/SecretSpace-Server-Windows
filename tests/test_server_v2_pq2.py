@@ -22,8 +22,8 @@ from test_server_v2_vaults import (bob, create, made, me, vault_dir,  # noqa: F4
                                    wrapped_key)
 from test_server_v2_sharing import (carol, my_vault, post_rotate,  # noqa: F401
                                     put_member, rotate_body, state, team,
-                                    team_up)
-from test_server_v2_key_sigs import put_key_sig
+                                    team_up, legacy_copies)
+from test_server_v2_key_sigs import put_key_sig, unsigned  # noqa: F401
 from test_server_v2_pq import hybrid_wrap
 import secretspace_server                                           # noqa: E402
 
@@ -68,7 +68,8 @@ BAD_PQ = [sig_pq(3308), sig_pq(3310), sig_pq(64), "not base64 !!", 12345]
 @pytest.fixture
 def signed(server, alice, bob, carol):
     """alice's vault with bob (editor) and Carol (reader), every key signed
-    by alice with Ed25519 only -- what a vault from before step 2 holds."""
+    by alice with Ed25519 only -- what a vault from before step 2 holds
+    (5.0 writes no such copy any more; it still serves the stored ones)."""
     class Signed:
         pass
     t = Signed()
@@ -80,6 +81,7 @@ def signed(server, alice, bob, carol):
     assert put_member(server, t.sa, t.vid, "bob", "editor", key_sig=sig())[0] == 200
     assert put_member(server, t.sa, t.vid, "Carol", "reader",
                       key_sig=sig())[0] == 200
+    legacy_copies(server, t.vid, ("key_sig_pq",))
     return t
 
 
@@ -108,12 +110,12 @@ def test_a_vault_keeps_the_pq_signature_it_was_made_with(server, alice):
 
 
 @pytest.mark.parametrize("pq", [None, ""])
-def test_a_vault_made_without_a_pq_signature_says_so(server, alice, pq):
+def test_a_vault_without_a_pq_signature_is_refused(server, alice, pq):
+    """5.0: key_sig_pq is required with every wrapped key."""
     session = session_for(server, alice)
-    status, view, sent = create(server, session, key_sig=sig(), key_sig_pq=pq)
-    assert status == 201
-    assert view["key_sig_pq"] == ""
-    assert entry(server, session, sent["id"])[1] == ""
+    status, _, sent = create(server, session, key_sig=sig(), key_sig_pq=pq)
+    assert status == 400
+    assert my_vault(server, session, sent["id"]) is None
 
 
 @pytest.mark.parametrize("bad", BAD_PQ)
@@ -126,7 +128,8 @@ def test_a_malformed_pq_signature_makes_no_vault(server, alice, bad):
 
 def test_a_pq_signature_without_a_classic_one_makes_no_vault(server, alice):
     session = session_for(server, alice)
-    status, answer, sent = create(server, session, key_sig_pq=sig_pq())
+    status, answer, sent = create(server, session, key_sig=None,
+                                  key_sig_pq=sig_pq())
     assert status == 400
     assert answer["error"] == ("A post-quantum signature needs the key's "
                                "signature beside it.")
@@ -166,7 +169,7 @@ def test_a_member_with_a_pq_but_no_classic_signature_is_refused(server, alice, b
     sa = session_for(server, alice)
     view, _ = made(server, sa)
     before = state(server, view["id"], "alice", "bob")
-    assert put_member(server, sa, view["id"], "bob", "editor",
+    assert put_member(server, sa, view["id"], "bob", "editor", key_sig=None,
                       key_sig_pq=sig_pq())[0] == 400
     assert state(server, view["id"], "alice", "bob") == before
 
@@ -192,9 +195,10 @@ def test_a_member_added_again_has_no_old_pq_signature(server, alice, bob):
     body = rotate_body(vid, ["alice"], remove=["bob"], revision=0)
     body.pop("blob"), body.pop("revision")
     assert post_rotate(server, sa, vid, body)[0] == 200
-    classic = sig()
-    assert put_member(server, sa, vid, "bob", "editor", key_sig=classic)[0] == 200
-    assert entry(server, sb, vid) == (classic, "", "alice")
+    classic, pq = sig(), sig_pq()
+    assert put_member(server, sa, vid, "bob", "editor", key_sig=classic,
+                      key_sig_pq=pq)[0] == 200
+    assert entry(server, sb, vid) == (classic, pq, "alice")
 
 
 # --- changing the key -------------------------------------------------------------------
@@ -216,42 +220,39 @@ def test_a_key_change_stores_each_members_pq_signature(server, team_up):
             (body["key_sigs"][name], body["key_sigs_pq"][name], "alice")
 
 
-def test_a_key_change_without_pq_signatures_clears_the_old_ones(server, signed):
-    """Stale rule on rotate: an old client changes the key and sends no
-    key_sigs_pq; no ML-DSA signature over the OLD key may stay."""
+def test_a_key_change_without_pq_signatures_is_refused(server, signed):
+    """5.0: a client that changes the key without key_sigs_pq (an app from
+    before 5.0) is refused, and the old key with its signatures stays."""
     t = signed
     for name in ALL:
         assert post_sig_pq(server, t.sa, t.vid,
                            {"member": name, "key_sig_pq": sig_pq()})[0] == 200
+    before = state(server, t.vid, "alice", "bob", "Carol")
     body = rotate_body(t.vid, ALL, revision=0)
-    body.pop("blob"), body.pop("revision")
-    body["key_sigs"] = {name: sig() for name in ALL}
-    assert post_rotate(server, t.sa, t.vid, body)[0] == 200
-    for name, attr in SESSIONS:
-        assert entry(server, getattr(t, attr), t.vid) == \
-            (body["key_sigs"][name], "", "alice")
+    body.pop("blob"), body.pop("revision"), body.pop("key_sigs_pq")
+    assert post_rotate(server, t.sa, t.vid, body)[0] == 400
+    assert state(server, t.vid, "alice", "bob", "Carol") == before
 
 
-def test_a_key_change_with_no_signatures_at_all_clears_both(server, alice):
+def test_a_key_change_with_no_signatures_at_all_is_refused(server, alice):
     sa = session_for(server, alice)
     status, view, sent = create(server, sa, key_sig=sig(), key_sig_pq=sig_pq())
+    before = entry(server, sa, sent["id"])
     body = rotate_body(sent["id"], ["alice"], revision=0)
     body.pop("blob"), body.pop("revision")
-    assert post_rotate(server, sa, sent["id"], body)[0] == 200
-    assert entry(server, sa, sent["id"]) == ("", "", "alice")
+    body.pop("key_sigs"), body.pop("key_sigs_pq")
+    assert post_rotate(server, sa, sent["id"], body)[0] == 400
+    assert entry(server, sa, sent["id"]) == before
 
 
-def test_a_key_change_may_mix_members_with_and_without_pq(server, team_up):
+def test_a_key_change_with_one_empty_pq_signature_is_refused(server, team_up):
+    """5.0: no member who stays may be left without an ML-DSA signature."""
     t = team_up
+    before = state(server, t.vid, "alice", "bob", "Carol")
     body = rotate_body(t.vid, ALL)
-    body["wrapped_keys"]["alice"] = hybrid_wrap()
-    body["key_sigs"] = {name: sig() for name in ALL}
     body["key_sigs_pq"] = {"alice": sig_pq(), "bob": "", "Carol": sig_pq()}
-    status, view = post_rotate(server, t.sa, t.vid, body)
-    assert status == 200, view
-    for name, attr in SESSIONS:
-        assert entry(server, getattr(t, attr), t.vid) == \
-            (body["key_sigs"][name], body["key_sigs_pq"][name], "alice")
+    assert post_rotate(server, t.sa, t.vid, body)[0] == 400
+    assert state(server, t.vid, "alice", "bob", "Carol") == before
 
 
 @pytest.mark.parametrize("change", ["missing one", "one too many", "bad length",
@@ -283,13 +284,14 @@ def test_pq_signatures_that_do_not_fit_change_nothing(server, team_up, change):
 
 
 @pytest.mark.parametrize("empty", [{}, None])
-def test_an_empty_pq_dict_is_the_same_as_none(server, team_up, empty):
+def test_an_empty_or_missing_pq_dict_is_refused(server, team_up, empty):
     t = team_up
+    before = state(server, t.vid, "alice", "bob", "Carol")
     body = rotate_body(t.vid, ALL)
     body["key_sigs"] = {name: sig() for name in ALL}
     body["key_sigs_pq"] = empty
-    assert post_rotate(server, t.sa, t.vid, body)[0] == 200
-    assert entry(server, t.sb, t.vid)[1] == ""
+    assert post_rotate(server, t.sa, t.vid, body)[0] == 400
+    assert state(server, t.vid, "alice", "bob", "Carol") == before
 
 
 def test_rotate_for_fifty_members_with_pq_signatures_fits(server, alice):
@@ -323,29 +325,29 @@ def test_rotate_for_fifty_members_with_pq_signatures_fits(server, alice):
 
 # --- a member vouches for its own key (PUT .../key-sig) --------------------------------
 
-def test_set_key_sig_may_carry_a_pq_signature(server, team):
-    t = team
+def test_set_key_sig_carries_a_pq_signature(server, unsigned):
+    t = unsigned
     classic, pq = sig(), sig_pq()
     assert put_key_sig(server, t.sb, t.vid,
                        {"key_sig": classic, "key_sig_pq": pq})[0] == 200
     assert entry(server, t.sb, t.vid) == (classic, pq, "bob")
 
 
-def test_set_key_sig_without_pq_drops_a_stale_one(server, team):
-    """Stale rule on set_key_sig: whatever ML-DSA signature sat on the entry
-    goes when the classic one is set without one."""
-    t = team
+def test_set_key_sig_without_pq_is_refused(server, unsigned):
+    """5.0: set_key_sig without key_sig_pq is refused and changes nothing,
+    not even a stale ML-DSA signature left on the entry."""
+    t = unsigned
     data = read_members(server, t.vid)
     data["members"]["bob"]["key_sig_pq"] = sig_pq()       # left from before
     write_members(server, t.vid, data)
-    classic = sig()
-    assert put_key_sig(server, t.sb, t.vid, {"key_sig": classic})[0] == 200
-    assert entry(server, t.sb, t.vid) == (classic, "", "bob")
+    before = state(server, t.vid, "alice", "bob", "Carol")
+    assert put_key_sig(server, t.sb, t.vid, {"key_sig": sig()})[0] == 400
+    assert state(server, t.vid, "alice", "bob", "Carol") == before
 
 
 @pytest.mark.parametrize("bad", BAD_PQ)
-def test_set_key_sig_with_a_bad_pq_signature_changes_nothing(server, team, bad):
-    t = team
+def test_set_key_sig_with_a_bad_pq_signature_changes_nothing(server, unsigned, bad):
+    t = unsigned
     before = state(server, t.vid, "alice", "bob", "Carol")
     assert put_key_sig(server, t.sb, t.vid,
                        {"key_sig": sig(), "key_sig_pq": bad})[0] == 400
@@ -423,8 +425,8 @@ def test_a_pq_signature_from_create_is_not_replaced_either(server, alice):
     assert entry(server, sa, view["id"])[1] == pq
 
 
-def test_a_key_without_a_classic_signature_takes_no_pq_one(server, team):
-    t = team                       # keys added without any signature
+def test_a_key_without_a_classic_signature_takes_no_pq_one(server, unsigned):
+    t = unsigned                   # keys added without any signature
     before = state(server, t.vid, "alice", "bob", "Carol")
     status, answer = post_sig_pq(server, t.sa, t.vid,
                                  {"member": "bob", "key_sig_pq": sig_pq()})
@@ -448,11 +450,14 @@ def test_a_member_who_did_not_sign_the_key_is_refused(server, signed, who, targe
     assert state(server, t.vid, "alice", "bob", "Carol") == before
 
 
-def test_a_member_who_is_not_an_owner_back_fills_its_own_signature(server, team):
-    """bob (editor) signed his own key with PUT .../key-sig, so he is its
-    signer: he may add the ML-DSA one, and alice (an owner) may not."""
-    t = team
-    assert put_key_sig(server, t.sb, t.vid, {"key_sig": sig()})[0] == 200
+def test_a_member_who_is_not_an_owner_back_fills_its_own_signature(server, unsigned):
+    """bob (editor) signed his own key with PUT .../key-sig before step 2,
+    so he is its signer: he may add the ML-DSA one, and alice (an owner)
+    may not."""
+    t = unsigned
+    data = read_members(server, t.vid)
+    data["members"]["bob"].update(key_sig=sig(), key_signer="bob")
+    write_members(server, t.vid, data)
     assert post_sig_pq(server, t.sa, t.vid,
                        {"member": "bob", "key_sig_pq": sig_pq()})[0] == 403
     pq = sig_pq()
@@ -461,9 +466,10 @@ def test_a_member_who_is_not_an_owner_back_fills_its_own_signature(server, team)
     assert entry(server, t.sb, t.vid)[1:] == (pq, "bob")
 
 
-def test_a_removed_signer_can_no_longer_back_fill(server, team):
-    t = team
-    assert put_key_sig(server, t.sb, t.vid, {"key_sig": sig()})[0] == 200
+def test_a_removed_signer_can_no_longer_back_fill(server, unsigned):
+    t = unsigned
+    assert put_key_sig(server, t.sb, t.vid,
+                       {"key_sig": sig(), "key_sig_pq": sig_pq()})[0] == 200
     # bob, the signer of his own key, leaves the vault: he is no member now.
     assert server.request("DELETE", f"/v2/vaults/{t.vid}/members/bob",
                           token=t.sb)[0] == 200
@@ -538,18 +544,17 @@ def test_only_post_reaches_back_fill(server, signed, method):
     assert entry(server, t.sb, t.vid)[1] == ""
 
 
-def test_back_filled_then_a_key_change_drops_it(server, signed):
+def test_back_filled_then_a_key_change_replaces_it(server, signed):
     t = signed
     assert post_sig_pq(server, t.sa, t.vid,
                        {"member": "bob", "key_sig_pq": sig_pq()})[0] == 200
     body = rotate_body(t.vid, ALL, revision=0)
     body.pop("blob"), body.pop("revision")
-    body["key_sigs"] = {name: sig() for name in ALL}
     assert post_rotate(server, t.sa, t.vid, body)[0] == 200
-    assert entry(server, t.sb, t.vid)[1] == ""
-    # and the new key takes a back-fill again
+    # the new key's own ML-DSA signature, never the back-filled one
+    assert entry(server, t.sb, t.vid)[1] == body["key_sigs_pq"]["bob"]
     assert post_sig_pq(server, t.sa, t.vid,
-                       {"member": "bob", "key_sig_pq": sig_pq()})[0] == 200
+                       {"member": "bob", "key_sig_pq": sig_pq()})[0] == 409
 
 
 def test_back_fill_writes_no_audit_line_like_set_key_sig(server, signed):

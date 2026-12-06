@@ -17,12 +17,21 @@ from test_server_v2 import Account, alice, b64, session_for, signup  # noqa: F40
 from test_server_v2_vaults import bob, create, made, wrapped_key  # noqa: F401
 from test_server_v2_sharing import (carol, my_vault, post_rotate,  # noqa: F401
                                     put_member, rotate_body, state, team,
-                                    team_up)
+                                    team_up, legacy_copies)
+from test_server_v2 import key_sig_pq
 import secretspace_server                                           # noqa: E402
 
 
 def sig(size: int = secretspace_server.KEY_SIG_LEN) -> str:
     return b64(os.urandom(size))
+
+
+@pytest.fixture
+def unsigned(server, team):
+    """The team's vault as one made before keys were signed: no key_sig and
+    no key_sig_pq on any copy (copies the server still serves)."""
+    legacy_copies(server, team.vid, ("key_sig", "key_sig_pq"))
+    return team
 
 
 def put_key_sig(server, session, vault_id, body):
@@ -47,11 +56,14 @@ def test_a_vault_keeps_the_signature_it_was_made_with(server, alice):
     assert (mine["key_sig"], mine["key_signer"]) == (signature, "alice")
 
 
-def test_a_vault_made_without_a_signature_says_so(server, alice):
+@pytest.mark.parametrize("pq", [None, "with pq"])
+def test_a_vault_cannot_be_made_without_a_signature(server, alice, pq):
+    """5.0: every wrapped key comes signed (both signatures)."""
     session = session_for(server, alice)
-    status, view, _ = create(server, session)
-    assert status == 201
-    assert view["key_sig"] == ""
+    status, _, sent = create(server, session, key_sig=None,
+                             key_sig_pq=None if pq is None else key_sig_pq())
+    assert status == 400
+    assert my_vault(server, session, sent["id"]) is None
 
 
 @pytest.mark.parametrize("bad", [b64(os.urandom(63)), b64(os.urandom(65)),
@@ -117,15 +129,17 @@ def test_a_key_change_stores_each_members_new_signature(server, team_up):
             (body["wrapped_keys"][name], body["key_sigs"][name], "alice")
 
 
-def test_a_key_change_without_signatures_clears_the_old_ones(server, alice):
+def test_a_key_change_without_signatures_is_refused(server, alice):
+    """5.0: a new key without signatures is refused, and the old key with
+    its signatures stays as it was."""
     sa = session_for(server, alice)
     status, view, sent = create(server, sa, key_sig=sig())
+    before = my_vault(server, sa, sent["id"])
     body = rotate_body(sent["id"], ["alice"], revision=0)
     body.pop("blob"), body.pop("revision")
-    assert post_rotate(server, sa, sent["id"], body)[0] == 200
-    mine = my_vault(server, sa, sent["id"])
-    # an old signature must not sit beside a key it was not made for
-    assert mine["key_sig"] == "" and mine["wrapped_key"] == body["wrapped_keys"]["alice"]
+    body.pop("key_sigs"), body.pop("key_sigs_pq")
+    assert post_rotate(server, sa, sent["id"], body)[0] == 400
+    assert my_vault(server, sa, sent["id"]) == before
 
 
 @pytest.mark.parametrize("change", ["missing one", "one too many", "bad length",
@@ -150,16 +164,18 @@ def test_signatures_that_do_not_fit_the_members_change_nothing(server, team_up,
 
 
 # --- a member vouches for the key it holds (vaults from before signatures) ---------
-def test_a_member_signs_its_own_unsigned_key_once(server, team):
-    t = team
+def test_a_member_signs_its_own_unsigned_key_once(server, unsigned):
+    t = unsigned
     signature = sig()
-    assert put_key_sig(server, t.sb, t.vid, {"key_sig": signature})[0] == 200
+    assert put_key_sig(server, t.sb, t.vid,
+                       {"key_sig": signature, "key_sig_pq": key_sig_pq()})[0] == 200
     mine = my_vault(server, t.sb, t.vid)
     assert (mine["key_sig"], mine["key_signer"]) == (signature, "bob")
     # nobody else's entry changed
     assert my_vault(server, t.sa, t.vid)["key_sig"] == ""
     # and it cannot be replaced
-    assert put_key_sig(server, t.sb, t.vid, {"key_sig": sig()})[0] == 409
+    assert put_key_sig(server, t.sb, t.vid,
+                       {"key_sig": sig(), "key_sig_pq": key_sig_pq()})[0] == 409
     assert my_vault(server, t.sb, t.vid)["key_sig"] == signature
 
 
@@ -168,17 +184,19 @@ def test_a_key_signed_by_an_owner_is_not_replaced_by_the_member(server, alice, b
     view, _ = made(server, sa)
     signature = sig()
     put_member(server, sa, view["id"], "bob", "editor", key_sig=signature)
-    assert put_key_sig(server, sb, view["id"], {"key_sig": sig()})[0] == 409
+    assert put_key_sig(server, sb, view["id"],
+                       {"key_sig": sig(), "key_sig_pq": key_sig_pq()})[0] == 409
     mine = my_vault(server, sb, view["id"])
     assert (mine["key_sig"], mine["key_signer"]) == (signature, "alice")
 
 
 @pytest.mark.parametrize("body", [{}, {"key_sig": ""}, {"key_sig": "!!"},
                                   {"key_sig": b64(os.urandom(63))}])
-def test_a_missing_or_malformed_own_signature_is_refused(server, team, body):
-    t = team
+def test_a_missing_or_malformed_own_signature_is_refused(server, unsigned, body):
+    t = unsigned
     before = state(server, t.vid, "alice", "bob", "Carol")
-    assert put_key_sig(server, t.sb, t.vid, body or {"x": 1})[0] == 400
+    body = dict(body or {"x": 1}, key_sig_pq=key_sig_pq())
+    assert put_key_sig(server, t.sb, t.vid, body)[0] == 400
     assert state(server, t.vid, "alice", "bob", "Carol") == before
 
 
