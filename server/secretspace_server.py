@@ -84,9 +84,13 @@ HEADER_DROP_HISTORY = "X-SecretSpace-Drop-History"
 HEADER_CLIENT = "X-SecretSpace-Client"
 
 #: The oldest app of each kind this server works with, told to everyone by
-#: /health and refused below it. (An app older than HEADER_CLIENT cannot be
-#: refused this way, and is not meant to be: 2.x and 3.x are still served.)
-MIN_CLIENT = {"windows": "4.0.0", "linux": "2.0.0"}
+#: /health and refused below it. SecretSpace 5.0 is post-quantum only: every
+#: app writes hybrid wrapped keys with ML-DSA signatures, so nothing older
+#: than 5.0.0 is served. (An app older than HEADER_CLIENT -- Windows 4.7.0 /
+#: Linux 2.6.0 -- sends no version and cannot be refused this way; the
+#: post-quantum checks below refuse what it writes instead.)
+MIN_CLIENT = {"windows": "5.0.0", "linux": "5.0.0", "android": "5.0.0",
+              "ios": "5.0.0"}
 
 _CLIENT = re.compile(r"([a-z]{1,16})/(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
 
@@ -115,7 +119,8 @@ def refused_client(header) -> str:
             tuple(map(int, least.split("."))):
         return ""
     return (f"This server needs SecretSpace {least} or newer on this device. "
-            "Update SecretSpace, then sync again. Nothing was changed.")
+            f"Update SecretSpace to {least} or newer, then sync again. "
+            "Nothing was changed.")
 
 # The project was called PassMan until November 2026. These are the names
 # from then. They are only ever READ -- from a settings file written by an
@@ -349,12 +354,17 @@ WRAP_VERSION_PQ = 3
 
 
 def _wrapped_key(value, what: str) -> str:
-    """A wrapped vault key as stored: classic (93 bytes) or post-quantum
-    (1181 bytes, starting with byte 3). Anything else is refused."""
+    """A wrapped vault key as it is written from 5.0 on: post-quantum only
+    (1181 bytes, starting with byte 3). A classic one (93 bytes) is refused
+    -- copies stored before 5.0 are still served until their vault gets a
+    new key -- and anything else too."""
     raw = _unb64(value, what)
-    if len(raw) == WRAPPED_KEY_LEN or \
-            (len(raw) == WRAPPED_KEY_LEN_PQ and raw[0] == WRAP_VERSION_PQ):
+    if len(raw) == WRAPPED_KEY_LEN_PQ and raw[0] == WRAP_VERSION_PQ:
         return _b64(raw)
+    if len(raw) == WRAPPED_KEY_LEN:
+        raise V2Error(400, f"{what} is not post-quantum. This server needs "
+                           "SecretSpace 5.0 or newer: update SecretSpace, "
+                           "then sync again.")
     raise V2Error(400, f"{what} has the wrong length.")
 
 
@@ -410,16 +420,19 @@ def _key_sig(value):
 
 #: Beside it, from post-quantum step 2 on, an ML-DSA-65 signature by the
 #: signer's post-quantum key over the same message (3309 bytes), so the key
-#: stays vouched for once a quantum computer could forge Ed25519. Optional;
-#: the server only checks the length, the devices check the signature.
+#: stays vouched for once a quantum computer could forge Ed25519. Required
+#: with every wrapped key written from 5.0 on; the server only checks the
+#: length, the devices check the signature.
 KEY_SIG_PQ_LEN = 3309
 
 
 def _key_sig_pq(value, key_sig: str):
-    """An optional post-quantum key signature as stored ("" when none came).
-    It only ever stands next to a classic one (``key_sig``)."""
+    """A post-quantum key signature as stored. It is required (5.0), and only
+    ever stands next to a classic one (``key_sig``)."""
     if value is None or value == "":
-        return ""
+        raise V2Error(400, "The key's post-quantum signature is missing. This "
+                           "server needs SecretSpace 5.0 or newer: update "
+                           "SecretSpace, then sync again.")
     sig = _b64(_unb64(value, "The key's post-quantum signature",
                       KEY_SIG_PQ_LEN))
     if not key_sig:
@@ -648,10 +661,8 @@ class AccountStore:
         signing_key = body.get("signing_key")
         if signing_key is not None:
             signing_key = _b64(_unb64(signing_key, "The signing key", 32))
-        # The post-quantum keys come all four together, or not at all.
-        pq_keys = {}
-        if any(body.get(field) is not None for field in PQ_KEYS):
-            pq_keys = _pq_keys(body)
+        # The post-quantum keys: all four, always (5.0 is post-quantum only).
+        pq_keys = _pq_keys(body)
         proof = body.get("recovery_proof")
         if proof is not None:
             proof = hash_login_key(_unb64(proof, "The recovery proof",
@@ -1215,6 +1226,13 @@ class AccountStore:
                 people[who]["role"] = role
                 self._write_json(self._members_path(vault_id), members)
                 return {"username": who, "role": role, "added": False}
+            if not target.get("mlkem_public"):
+                # 5.0: a vault key goes only to an account it can be wrapped
+                # to post-quantum. Older accounts publish theirs at their
+                # first 5.0 sync (PUT /v2/me/pq-keys).
+                raise V2Error(409, f"“{who}” has to update SecretSpace to 5.0 "
+                                   "and sync once before a vault can be "
+                                   "shared with them.")
             wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
             key_sig = _key_sig(body.get("key_sig"))
             key_sig_pq = _key_sig_pq(body.get("key_sig_pq"), key_sig)
@@ -1299,8 +1317,7 @@ class AccountStore:
                                    "members who stay.")
             sigs = {name: _key_sig(sigs.get(name)) for name in staying}
             sigs_pq = body.get("key_sigs_pq") or {}
-            if not isinstance(sigs_pq, dict) or \
-                    (sigs_pq and sorted(sigs_pq) != sorted(staying)):
+            if not isinstance(sigs_pq, dict) or sorted(sigs_pq) != sorted(staying):
                 raise V2Error(400, "The keys' post-quantum signatures do not "
                                    "match the members who stay.")
             sigs_pq = {name: _key_sig_pq(sigs_pq.get(name), sigs[name])
@@ -1696,6 +1713,9 @@ class Handler(BaseHTTPRequestHandler):
             # post-quantum wrapped vault keys (Linux 2.6.0 / Windows 2.5.0).
             # "pq2" = an ML-DSA signature beside each vault key's Ed25519 one
             # (key_sig_pq, POST .../key-sig-pq) (Linux 2.7.0 / Windows 2.6.0).
+            # "pq-only" = SecretSpace 5.0: only hybrid wrapped keys, each with
+            # its ML-DSA signature, sign-up with post-quantum keys, sharing
+            # only with accounts that have them, apps 5.0.0 or newer (5.0.0).
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
@@ -1703,7 +1723,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
-                                                 "pq2"]})
+                                                 "pq2", "pq-only"]})
         if self._refused():
             return None
         if self._is_v2():

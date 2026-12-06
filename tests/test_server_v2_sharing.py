@@ -17,7 +17,8 @@ import pytest
 # First: it puts server/ on the path, and brings the running-server fixture.
 from test_server_http import TOKEN, server  # noqa: F401  (fixture)
 from test_server_v2 import (Account, alice, b64, keyset_blob,  # noqa: F401
-                            login, put_vault, session_for, signup, vault_blob)
+                            login, put_vault, session_for, signup, vault_blob,
+                            key_sig, key_sig_pq)
 from test_server_v2_vaults import (bob, create, create_body, made, me,  # noqa: F401
                                    new_id, sealed_name, vault_dir, wrapped_key)
 import secretspace_server                                           # noqa: E402
@@ -66,6 +67,9 @@ def put_member(server, session, vault_id, name, role, wrapped="new", **changes):
         body["wrapped_key"] = wrapped_key()
     elif wrapped is not None:
         body["wrapped_key"] = wrapped
+    if wrapped is not None:
+        # 5.0: every wrapped key comes with both signatures.
+        body["key_sig"], body["key_sig_pq"] = key_sig(), key_sig_pq()
     body.update(changes)
     body = {k: v for k, v in body.items() if v is not None}
     status, _, answer = server.request(
@@ -121,9 +125,26 @@ def state(server, vault_id, *names):
     return out
 
 
+def legacy_copies(server, vault_id, fields=("key_sig_pq",), names=None):
+    """Make the stored copies of a vault (all, or ``names``) look like ones
+    written before 5.0: ``fields`` emptied. The server still serves such
+    copies until the vault gets a new key; it only refuses to write them."""
+    path = os.path.join(vault_dir(server, vault_id), "members.json")
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    for name, entry in data["members"].items():
+        if names is None or name in names:
+            for field in fields:
+                entry[field] = ""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+
+
 def rotate_body(vault_id, staying, remove=(), generation=1, revision=3):
     body = {"generation": generation,
             "wrapped_keys": {name: wrapped_key() for name in staying},
+            "key_sigs": {name: key_sig() for name in staying},
+            "key_sigs_pq": {name: key_sig_pq() for name in staying},
             "name": sealed_name(),
             "blob": vault_blob(vault_id, generation),
             "revision": revision}
@@ -217,8 +238,7 @@ def test_public_key_lookup_gives_both_keys_and_the_servers_spelling(server, alic
                                      token=session)
     assert status == 200
     assert body == {"username": "Carol", "public_key": b64(carol.public_key),
-                    "signing_key": "", "mlkem_public": "", "mldsa_public": "",
-                    "pq_sig": "", "pq_sig_mldsa": ""}
+                    "signing_key": "", **carol.pq}
 
 
 def test_public_key_lookup_carries_the_signing_key_when_there_is_one(server, alice):
@@ -441,7 +461,7 @@ def test_the_members_list_is_sorted_and_says_who_added_whom(server, team):
     assert all(m["added_at"].endswith("Z") for m in body["members"][1:])
     assert set(body["members"][0]) == {"username", "role", "added_by", "added_at",
                                        "format", "wrap"}
-    assert all(m["wrap"] == "classic" for m in body["members"])
+    assert all(m["wrap"] == "pq" for m in body["members"])
 
 
 def test_every_member_may_read_the_members_list_but_it_holds_no_keys(server, team):
@@ -959,7 +979,8 @@ def test_the_log_holds_no_blob_key_or_name_material(server, team_up):
     key = wrapped_key()
     put_member(server, t.sa, t.vid, "bob", "owner", wrapped=None)
     signup(server, Account("dora"))
-    put_member_body = {"role": "reader", "wrapped_key": key}
+    put_member_body = {"role": "reader", "wrapped_key": key,
+                       "key_sig": key_sig(), "key_sig_pq": key_sig_pq()}
     server.request("PUT", f"/v2/vaults/{t.vid}/members/dora", put_member_body,
                    token=t.sa)
     renamed = sealed_name()
