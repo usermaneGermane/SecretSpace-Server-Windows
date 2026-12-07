@@ -3031,7 +3031,10 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", ADMIN_CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # same-origin, not no-referrer: under no-referrer a browser sends
+        # "Origin: null" with the page's own forms, and _origin_ok refuses
+        # every POST (5.1.0 could not log in). Other sites still get nothing.
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         for key, value in headers:
             self.send_header(key, value)
