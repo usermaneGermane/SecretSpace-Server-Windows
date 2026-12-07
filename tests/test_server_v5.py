@@ -45,9 +45,10 @@ def health(server):
 
 # --- 6. /health ----------------------------------------------------------------------
 
-def test_health_says_5_0_0_and_pq_only(server):
+def test_health_says_5_x_and_pq_only(server):
     body = health(server)
-    assert body["version"] == secretspace_server.SERVER_VERSION == "5.0.0"
+    assert body["version"] == secretspace_server.SERVER_VERSION
+    assert body["version"].startswith("5.")
     assert "pq-only" in body["features"]
     # the earlier features stay: a 5.0 app still checks for them
     for feature in ("vaults", "sharing", "recovery", "signed-keys", "format-2",

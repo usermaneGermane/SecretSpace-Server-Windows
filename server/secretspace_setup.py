@@ -9,11 +9,13 @@ Linux (systemd):
     sudo python3 secretspace_setup.py tls          # turn HTTPS on (below)
     sudo python3 secretspace_setup.py migrate      # move an install from
                                                    # before the rename (below)
-    sudo python3 secretspace_setup.py admin add|remove NAME | admin list
+    sudo python3 secretspace_setup.py admin password NAME | remove NAME | list
+    sudo python3 secretspace_setup.py admin port N | networks CIDRS|default
 
 Windows (SecretSpace-Server-Installer.exe runs the first one for you):
     SecretSpace-Server-Setup.exe [setup] | new-token | show-token | remove
-    SecretSpace-Server-Setup.exe admin add|remove NAME | admin list
+    SecretSpace-Server-Setup.exe admin password NAME | remove NAME | list
+    SecretSpace-Server-Setup.exe admin port N | networks CIDRS|default
 
 `setup` asks which address to listen on (listing this machine's networks)
 and which port, writes them to sync.env, creates the token if there is none
@@ -44,23 +46,38 @@ needs a new setting. `migrate --dry-run` only shows what it would do;
 `migrate --undo` puts the old names back. On Windows the installer does the
 same by itself.
 
-`admin` says which accounts may use the app's Server admin window
-(<store>/_v2/admins.json). It is off until an account is added; only an
-account that exists on this server can be. The server reads the list on
-every request, so nothing is restarted.
+`admin` looks after the server admin web page (DESIGN-ADMIN-WEB.md):
+`admin password NAME` sets the password of the web admin NAME (asked twice;
+<store>/_v2/admin_web.json holds a scrypt hash), `admin remove NAME` takes
+one away, `admin list` shows them. Web admins are not SecretSpace accounts.
+`admin port N` moves the page (443 by default, 0 turns it off) and `admin
+networks` says who may open it (the private ranges by default).
+
+`admin-helper` is the privileged helper of that page, run by the system:
+on Linux the secretspace-admin-helper service, on a Unix socket only the
+service account may open; on Windows the SecretSpace Admin Helper task
+(SYSTEM), reading request files from a protected folder. It takes only the
+actions of secretspace_server.check_helper_request, and runs them as the
+commands of this file.
 
 Standard library only, like the server.
 """
 
 import os
+import re
 import sys
 import json
+import time
 import shutil
 import socket
+import struct
+import getpass
+import hashlib
 import secrets
 import argparse
 import ipaddress
 import subprocess
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import secretspace_server                                       # noqa: E402
@@ -105,8 +122,11 @@ ALL_NETWORKS = "0.0.0.0"
 LOCALHOST = "127.0.0.1"
 
 #: sync.env keys, without their prefix. ALLOW_FROM is the extra addresses
-#: let through the firewall: only the setup reads it, the server ignores it.
-SETTING_KEYS = ("HOST", "PORT", "ALLOW_FROM", "CERT", "KEY")
+#: let through the firewall: only the setup (and the admin page, to show
+#: them) reads it. ADMIN_PORT and ADMIN_NETWORKS are the admin web page's.
+SETTING_KEYS = ("HOST", "PORT", "ALLOW_FROM", "CERT", "KEY", "ADMIN_PORT",
+                "ADMIN_NETWORKS")
+ADMIN_KEYS = ("ADMIN_PORT", "ADMIN_NETWORKS")
 ALLOW_KEY = ENV_PREFIX + "ALLOW_FROM"
 #: What clears the list, typed at the question or given to --allow-from.
 NONE_WORDS = ("-", "none")
@@ -240,8 +260,9 @@ def read_settings(path):
     return found
 
 
-def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None):
-    """sync.env. ``tls``: (certificate, key) when HTTPS is on."""
+def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None, admin=None):
+    """sync.env. ``tls``: (certificate, key) when HTTPS is on. ``admin``:
+    the admin page's settings that are set (admin_of)."""
     text = ("# SecretSpace sync server -- written by its setup.\n"
             "# Change it by running the setup again.\n"
             f"{prefix}HOST={host}\n"
@@ -252,7 +273,26 @@ def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None):
     if tls:
         text += (f"# HTTPS (the setup's `tls` command).\n"
                  f"{prefix}CERT={tls[0]}\n{prefix}KEY={tls[1]}\n")
+    admin = {k: v for k, v in (admin or {}).items() if k in ADMIN_KEYS and v}
+    if admin:
+        text += "# The admin web page (the setup's `admin port|networks`).\n"
+        text += "".join(f"{prefix}{k}={admin[k]}\n" for k in ADMIN_KEYS
+                        if k in admin)
     return text
+
+
+def admin_of(settings):
+    """The admin page's settings in read_settings, to write back."""
+    return {k: settings[k] for k in ADMIN_KEYS if settings.get(k)}
+
+
+def admin_port_of(settings):
+    """The admin page's port (443 unless set; 0 = off)."""
+    try:
+        return int(settings.get("ADMIN_PORT") or
+                   secretspace_server.DEFAULT_ADMIN_PORT)
+    except ValueError:
+        return 0
 
 
 def tls_of(settings):
@@ -493,14 +533,20 @@ def server_command(frozen=None, executable=None):
         os.path.abspath(__file__)), SERVER_FILE)]
 
 
-def task_arguments(config_dir, host, port, prefix=(), tls=None):
+def task_arguments(config_dir, host, port, prefix=(), tls=None, admin=None):
+    admin = admin or {}
     return subprocess.list2cmdline([
         *prefix, "--host", host, "--port", str(port),
         "--store", os.path.join(config_dir, "store"),
         "--token-file", os.path.join(config_dir, "token"),
         "--log-file", os.path.join(config_dir, "logs", "server.log"),
         "--retry-bind", "10",
-        *(["--cert", tls[0], "--key", tls[1]] if tls else [])])
+        "--settings", os.path.join(config_dir, "sync.env"),
+        *(["--cert", tls[0], "--key", tls[1]] if tls else []),
+        *(["--admin-port", str(admin["ADMIN_PORT"])]
+          if admin.get("ADMIN_PORT") else []),
+        *(["--admin-networks", admin["ADMIN_NETWORKS"]]
+          if admin.get("ADMIN_NETWORKS") else [])])
 
 
 def register_task(run, program, arguments):
@@ -527,12 +573,14 @@ def restart_task(run):
     return ok(result)
 
 
-def firewall_windows(run, host, port, addresses, allow=()):
+def firewall_windows(run, host, port, addresses, allow=(), admin_port=0):
     """
-    Replace SecretSpace's inbound rule and say what it allows. Every network
-    means LocalSubnet -- the networks this PC is on, whichever they are
-    today -- and one network means just that range; the extra addresses
-    are added to either. This machine only needs no rule at all.
+    Replace SecretSpace's inbound rules and say what they allow. Every
+    network means LocalSubnet -- the networks this PC is on, whichever they
+    are today -- and one network means just that range; the extra addresses
+    are added to either. The admin page's port (``admin_port``, 0 = off)
+    gets a rule of its own for LocalSubnet only. This machine only needs no
+    rule at all.
     """
     remove = (f"Remove-NetFirewallRule -Group {ps_quote(FIREWALL_GROUP)} "
               "-ErrorAction SilentlyContinue")
@@ -546,21 +594,32 @@ def firewall_windows(run, host, port, addresses, allow=()):
     remotes = [remote, *allow]
     if allow:
         label += " and " + ", ".join(allow)
+    admin_rule = ""
+    if admin_port:
+        admin_rule = (
+            f"; New-NetFirewallRule -DisplayName "
+            f"{ps_quote(f'SecretSpace Admin Page (TCP {int(admin_port)})')} "
+            f"-Group {ps_quote(FIREWALL_GROUP)} -Direction Inbound -Action "
+            f"Allow -Protocol TCP -LocalPort {int(admin_port)} -RemoteAddress "
+            "'LocalSubnet' -Profile Any | Out-Null")
     result = run(powershell(
         f"{remove}; New-NetFirewallRule -DisplayName "
         f"{ps_quote(f'{TASK_NAME} (TCP {port})')} "
         f"-Group {ps_quote(FIREWALL_GROUP)} -Direction Inbound -Action Allow "
         f"-Protocol TCP -LocalPort {int(port)} -RemoteAddress "
-        f"{','.join(ps_quote(r) for r in remotes)} -Profile Any | Out-Null"))
+        f"{','.join(ps_quote(r) for r in remotes)} -Profile Any | Out-Null"
+        f"{admin_rule}"))
     if ok(result):
-        return f"Firewall: allowed {label} to TCP port {port}."
+        return (f"Firewall: allowed {label} to TCP port {port}" +
+                (f", and the local networks to the admin page (TCP "
+                 f"{int(admin_port)})." if admin_port else "."))
     return (f"Firewall: could not add the rule: "
             f"{(result.stderr if result else '').strip()}")
 
 
 def windows_folders(run, config_dir):
-    """The store and log folders, writable by LOCAL SERVICE."""
-    for sub in ("store", "logs"):
+    """The store, log and backup folders, writable by LOCAL SERVICE."""
+    for sub in ("store", "logs", "backups"):
         path = os.path.join(config_dir, sub)
         os.makedirs(path, exist_ok=True)
         run(["icacls", path, "/grant", f"{SID_LOCAL_SERVICE}:(OI)(CI)M"])
@@ -635,7 +694,8 @@ def cmd_setup(args, ask=input, say=print, run=_run):
 
     os.makedirs(args.config_dir, exist_ok=True)
     tls = tls_of(current)
-    write_atomic(env_path, render_env(host, port, allow, tls=tls).encode())
+    write_atomic(env_path, render_env(host, port, allow, tls=tls,
+                                      admin=admin_of(current)).encode())
     if not windows:
         os.chmod(env_path, 0o644)
     say(f"Wrote {env_path}: listening on {host}:{port}.")
@@ -650,17 +710,22 @@ def cmd_setup(args, ask=input, say=print, run=_run):
 
     if windows:
         windows_folders(run, args.config_dir)
-        say(firewall_windows(run, host, port, addresses, allow))
+        say(firewall_windows(run, host, port, addresses, allow,
+                             admin_port_of(current)))
         program, prefix = server_command()
         result = register_task(run, program, task_arguments(
-            args.config_dir, host, port, prefix, tls))
+            args.config_dir, host, port, prefix, tls, admin_of(current)))
         if not ok(result):
             sys.exit(f"Could not create the scheduled task: "
                      f"{(result.stderr if result else '').strip()}")
-        say("Started the server; it also starts by itself when Windows "
-            "starts." if restart_task(run) else
-            f"Created the task, but it did not start. Open Task Scheduler, "
-            f"find '{TASK_NAME}' and check its last result.")
+        if args.defer_restart:
+            say("Updated the task; the helper restarts the server.")
+        else:
+            say(install_helper_task(run, args.config_dir))
+            say("Started the server; it also starts by itself when Windows "
+                "starts." if restart_task(run) else
+                f"Created the task, but it did not start. Open Task "
+                f"Scheduler, find '{TASK_NAME}' and check its last result.")
     else:
         old_host = current.get("HOST")
         old_port = current.get("PORT")
@@ -671,7 +736,7 @@ def cmd_setup(args, ask=input, say=print, run=_run):
         if changed or allow != old_allow:
             firewall_linux(run, say, new_sources, port, old_sources,
                            int(old_port or 0))
-        if changed:
+        if changed and not args.defer_restart:
             say(restart_service(run))
     if tls and changed:
         covered = certificate_addresses(tls[0])
@@ -725,10 +790,15 @@ def cmd_remove(args, ask=input, say=print, run=_run):
                    "-ErrorAction SilentlyContinue; "
                    f"Unregister-ScheduledTask -TaskName {ps_quote(TASK_NAME)} "
                    "-Confirm:$false -ErrorAction SilentlyContinue; "
+                   f"Stop-ScheduledTask -TaskName {ps_quote(HELPER_TASK_NAME)} "
+                   "-ErrorAction SilentlyContinue; "
+                   f"Unregister-ScheduledTask -TaskName "
+                   f"{ps_quote(HELPER_TASK_NAME)} -Confirm:$false "
+                   "-ErrorAction SilentlyContinue; "
                    f"Remove-NetFirewallRule -Group {ps_quote(FIREWALL_GROUP)} "
                    "-ErrorAction SilentlyContinue"))
-    say(f"Removed the task and the firewall rule. The vaults, the token and "
-        f"the settings are still in {args.config_dir}.")
+    say(f"Removed the tasks and the firewall rules. The vaults, the token "
+        f"and the settings are still in {args.config_dir}.")
 
 
 # ---------------------------------------------------------------------------
@@ -758,10 +828,15 @@ WorkingDirectory={program_dir}/server
 EnvironmentFile={config_dir}/sync.env
 ExecStart=/usr/bin/python3 {program_dir}/server/{SERVER_FILE} \\
     --store {data_dir}/store \\
-    --token-file {config_dir}/token
+    --token-file {config_dir}/token \\
+    --settings {config_dir}/sync.env
 
 Restart=on-failure
 RestartSec=5
+
+# The admin web page listens on 443 by default (the ADMIN_PORT setting):
+# this lets the service account bind a port below 1024, and nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 # The service reads one token and writes one directory; nothing else on the
 # filesystem needs to be reachable from it.
@@ -773,7 +848,8 @@ ReadWritePaths={data_dir}
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+# AF_UNIX: the admin page asks the privileged helper on its Unix socket.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
@@ -888,7 +964,7 @@ def cmd_migrate(args, ask=input, say=print, run=_run):
                         for path in tls)
         write_atomic(env_path, render_env(settings["HOST"], settings["PORT"],
                                           allow or [], new["prefix"],
-                                          tls).encode())
+                                          tls, admin_of(settings)).encode())
         os.chmod(env_path, 0o644)
         say(f"Wrote {new['config']}/sync.env.")
         if old_unit_tls and not tls_of(settings):
@@ -1055,17 +1131,22 @@ def protect_key(run, path, platform):
         _own_file(path)
 
 
-def restart_server(run, platform, config_dir, settings):
-    """Restart with the settings now in sync.env. Returns what happened."""
+def restart_server(run, platform, config_dir, settings, restart=True):
+    """Restart with the settings now in sync.env. Returns what happened.
+    ``restart`` False (the admin helper restarts it afterwards): on Windows
+    only the task gets the new settings."""
     if platform != "windows":
-        return restart_service(run)
+        return restart_service(run) if restart else \
+            "The helper restarts the server."
     program, prefix = server_command()
     result = register_task(run, program, task_arguments(
         config_dir, settings["HOST"], settings["PORT"], prefix,
-        tls_of(settings)))
+        tls_of(settings), admin_of(settings)))
     if not ok(result):
         return ("Could not update the scheduled task: "
                 f"{(result.stderr if result else '').strip()}")
+    if not restart:
+        return "Updated the task; the helper restarts the server."
     return ("Restarted the server." if restart_task(run) else
             f"Restart '{TASK_NAME}' in Task Scheduler to use it.")
 
@@ -1108,12 +1189,14 @@ def cmd_tls(args, ask=input, say=print, run=_run):
                 "[y/N]: ").strip().lower() not in ("y", "yes"):
             say("Nothing changed.")
             return
-        write_atomic(env_path, render_env(host, port, allow or []).encode())
+        write_atomic(env_path, render_env(host, port, allow or [],
+                                          admin=admin_of(settings)).encode())
         if args.platform != "windows":
             os.chmod(env_path, 0o644)
         say(f"HTTPS is off; the certificate files stay in {args.config_dir}.")
         fresh = read_settings(env_path)
-        say(restart_server(run, args.platform, args.config_dir, fresh))
+        say(restart_server(run, args.platform, args.config_dir, fresh,
+                           not args.defer_restart))
         say(f"On each device: Settings -> Sync, change the address to "
             f"http://...:{port} and clear the certificate file.")
         return
@@ -1125,6 +1208,18 @@ def cmd_tls(args, ask=input, say=print, run=_run):
     ips = tls_addresses(host, addresses)
     names = list(dict.fromkeys(
         n for n in (socket.gethostname(), "localhost") if n))
+    extra = getattr(args, "add_name", None)
+    if extra:
+        try:
+            extra = secretspace_server.check_helper_request("tls-new",
+                                                            [extra])[0]
+        except ValueError as e:
+            sys.exit(str(e))
+        try:
+            ipaddress.ip_address(extra)
+            ips = list(dict.fromkeys([*ips, extra]))
+        except ValueError:
+            names = list(dict.fromkeys([*names, extra]))
     if current and not args.yes:
         say("HTTPS is on already. A new certificate replaces the old one: "
             "every device then needs the new certificate file.")
@@ -1151,8 +1246,8 @@ def cmd_tls(args, ask=input, say=print, run=_run):
         os.chmod(new_cert, 0o644)
     os.replace(new_key, key)
     os.replace(new_cert, cert)
-    write_atomic(env_path, render_env(host, port, allow or [],
-                                      tls=(cert, key)).encode())
+    write_atomic(env_path, render_env(host, port, allow or [], tls=(cert, key),
+                                      admin=admin_of(settings)).encode())
     if args.platform != "windows":
         os.chmod(env_path, 0o644)
     say(f"Made a certificate for {', '.join(ips)} "
@@ -1160,7 +1255,7 @@ def cmd_tls(args, ask=input, say=print, run=_run):
     say(f"  {cert}")
     say(f"  SHA-256: {certificate_fingerprint(cert)}")
     say(restart_server(run, args.platform, args.config_dir,
-                       read_settings(env_path)))
+                       read_settings(env_path), not args.defer_restart))
     say("")
     say("On each device:")
     say(f"  1. Copy {cert} to it (it is not secret; the key stays here).")
@@ -1173,12 +1268,8 @@ def cmd_tls(args, ask=input, say=print, run=_run):
 
 
 # ---------------------------------------------------------------------------
-# Server admins
+# The admin web page (DESIGN-ADMIN-WEB.md)
 # ---------------------------------------------------------------------------
-#: The apps that have the Server admin window.
-ADMIN_APPS = "Windows 4.14 / Linux 2.12"
-
-
 def store_dir(args):
     """The vault store the server uses: --store, else where the setup's
     service or task points it."""
@@ -1189,90 +1280,628 @@ def store_dir(args):
     return DATA_DIR + "/store"          # as in the systemd unit
 
 
-def admin_add(accounts, name, platform, say):
-    """Put an existing account on the list. None, or why it was refused."""
-    if not accounts.account(name):
-        names = accounts.usernames()
-        same = [n for n in names if n.lower() == name.lower()]
-        if same:
-            return (f"There is no account {name} on this server, but there "
-                    f"is {same[0]}: names are case-sensitive. Nothing "
-                    f"changed.")
-        if not names:
-            return (f"There is no account {name}: this server has no "
-                    f"accounts yet (in {os.path.dirname(accounts.root)}). "
-                    f"Nothing changed.")
-        return f"There is no account {name} on this server. Nothing changed."
-    current = accounts.admins()
-    if name in current:
-        say(f"{name} is a server admin already.")
-        return None
-    accounts.set_admins([*current, name])
-    path = os.path.join(accounts.root, secretspace_server.ADMINS_FILE)
-    if platform != "windows" and not _own_file(path):
+def admin_users(args):
+    return secretspace_server.AdminUsers(
+        os.path.join(store_dir(args), secretspace_server.V2_DIR))
+
+
+def _hand_to_service(path, platform, say):
+    """Linux: the server (its own user) reads and writes the admins' file,
+    and must be able to create files in _v2 beside it."""
+    if platform == "windows":
+        return
+    if not _own_file(path):
         say(f"Note: there is no user {SERVICE_USER} here; make sure the "
-            f"server can read {path}.")
-    say(f"{name} is now a server admin. The server reads the list on every "
-        f"request: no restart needed.")
-    say(f"In SecretSpace on a PC signed in as {name}: Settings -> Sync -> "
-        f"Server admin... (needs the app {ADMIN_APPS} or newer).")
-    return None
+            f"server can read and write {path}.")
 
 
-def admin_remove(accounts, name, platform, say):
-    current = accounts.admins()
-    if name not in current:
-        same = [n for n in current if n.lower() == name.lower()]
-        say(f"{name} was not a server admin; nothing changed."
+def _new_password(args, ask, say):
+    """The new password: from stdin (--password-stdin), else asked twice."""
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\r\n")
+        problem = secretspace_server.admin_password_problem(password)
+        if problem:
+            sys.exit(problem + " Nothing changed.")
+        return password
+    secret = getpass.getpass if ask is input else ask
+    for _ in range(3):
+        password = secret("New password: ")
+        problem = secretspace_server.admin_password_problem(
+            password, secret("The same again: "))
+        if not problem:
+            return password
+        say(problem)
+    sys.exit("Nothing changed.")
+
+
+def admin_password(args, name, ask, say):
+    users = admin_users(args)
+    if not isinstance(name, str) or not secretspace_server.VALID_ADMIN.fullmatch(name):
+        sys.exit("An admin name is 1 to 32 letters, digits, dots, dashes or "
+                 "underscores, starting with a letter or digit.")
+    password = _new_password(args, ask, say)
+    v2 = os.path.dirname(users.path)
+    made_v2 = not os.path.isdir(v2)
+    try:
+        added = users.set_password(name, password)
+    except ValueError as e:
+        sys.exit(f"{e} Nothing changed.")
+    if made_v2:
+        _hand_to_service(v2, args.platform, lambda line: None)
+    _hand_to_service(users.path, args.platform, say)
+    say(f"{'Added the web admin' if added else 'Changed the password of'} "
+        f"{name}. Logins in progress keep going until they end; the server "
+        "reads the file on every login, so nothing is restarted.")
+    settings = read_settings(os.path.join(args.config_dir, "sync.env"))
+    port = admin_port_of(settings)
+    if port:
+        shown = "" if port == 443 else f":{port}"
+        say(f"Open https://<this server>{shown}/admin in a browser on the "
+            "local network and log in as " + name + ".")
+    else:
+        say("The admin page is off: turn it on with `admin port 443`.")
+
+
+def admin_remove(args, name, say):
+    users = admin_users(args)
+    if not users.remove(name):
+        same = [n for n in users.names() if n.lower() == (name or "").lower()]
+        say(f"{name} is not a web admin; nothing changed."
             + (f" {same[0]} is (names are case-sensitive)." if same else ""))
         return
-    accounts.set_admins([n for n in current if n != name])
-    path = os.path.join(accounts.root, secretspace_server.ADMINS_FILE)
-    if platform != "windows":
-        _own_file(path)
-    say(f"{name} is no longer a server admin (no restart needed).")
-    if len(current) == 1:
-        say("Admin is off (no admins).")
+    _hand_to_service(users.path, args.platform, say)
+    say(f"{name} is no longer a web admin; their logins end at their next "
+        "click.")
+    if not users.names():
+        say("There are no web admins now: nobody can log in to the admin "
+            "page until `admin password NAME` sets one.")
 
 
-def admin_list(accounts, say):
-    names = accounts.admins()
+def admin_list(args, say):
+    users = admin_users(args)
+    names = users.names()
     if not names:
-        say("Admin is off (no admins).")
+        say("No web admins: set one with `admin password NAME`.")
+    else:
+        say("Web admins:")
+        for name in names:
+            say(f"  {name}")
+    old = os.path.join(store_dir(args), secretspace_server.V2_DIR, "admins.json")
+    if os.path.exists(old):
+        say(f"({old} is from the app's admin window before 5.1.0 and is no "
+            "longer used; you may delete it.)")
+
+
+def _write_admin_setting(args, say, run, key, value):
+    """ADMIN_PORT or ADMIN_NETWORKS into sync.env, then what follows: the
+    firewall rule and the task on Windows, a restart."""
+    env_path = os.path.join(args.config_dir, "sync.env")
+    settings = read_settings(env_path)
+    if "HOST" not in settings or "PORT" not in settings:
+        sys.exit("Run the setup first: there is no sync.env yet.")
+    if key == "ADMIN_PORT" and value != "0" and value == settings["PORT"]:
+        sys.exit(f"Port {value} is the sync port; choose another.")
+    admin = admin_of(settings)
+    if value:
+        admin[key] = value
+    else:
+        admin.pop(key, None)
+    allow, _ = check_allow(settings.get("ALLOW_FROM"))
+    write_atomic(env_path, render_env(settings["HOST"], settings["PORT"],
+                                      allow or [], tls=tls_of(settings),
+                                      admin=admin).encode())
+    if args.platform != "windows":
+        os.chmod(env_path, 0o644)
+    fresh = read_settings(env_path)
+    if args.platform == "windows":
+        say(firewall_windows(run, fresh["HOST"], fresh["PORT"],
+                             list_addresses(run, "windows"), allow or [],
+                             admin_port_of(fresh)))
+    say(restart_server(run, args.platform, args.config_dir, fresh,
+                       not args.defer_restart))
+    return fresh
+
+
+def admin_port(args, value, say, run):
+    port, problem = (None, None)
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        problem = f"{value!r} is not a number."
+    if problem is None and not 0 <= port <= 65535:
+        problem = "Use a port from 1 to 65535, or 0 to turn the page off."
+    if problem:
+        sys.exit(problem)
+    fresh = _write_admin_setting(args, say, run, "ADMIN_PORT", str(port))
+    if not port:
+        say("The admin page is off.")
         return
-    say("Server admins:")
-    for name in names:
-        say(f"  {name}" + ("" if accounts.account(name) else
-                           "  (no such account on this server)"))
+    say(f"The admin page is on port {port}.")
+    if args.platform != "windows" and ufw_active(run):
+        nets = [str(n) for _, n in networks_for(fresh["HOST"],
+                                                list_addresses(run))]
+        say("ufw is on. To reach the page from this machine's networks:")
+        for network in nets or ["<your network>"]:
+            say("    sudo ufw allow " + " ".join(ufw_rule(network, port)))
+
+
+def admin_networks(args, value, say, run):
+    text = (value or "").strip()
+    try:
+        networks = secretspace_server.parse_admin_networks(text)
+    except ValueError as e:
+        sys.exit(str(e))
+    keep = "" if text.lower() in ("", "default") else \
+        ",".join(str(n) for n in networks)
+    _write_admin_setting(args, say, run, "ADMIN_NETWORKS", keep)
+    say("The admin page answers on: " +
+        ", ".join(str(n) for n in networks) + ".")
 
 
 def cmd_admin(args, ask=input, say=print, run=_run):
     """
-    Who may use the Server admin window (DESIGN-ADMIN.md): the list in
-    <store>/_v2/admins.json. Only this command writes it, on the server
-    itself; nobody can make themselves an admin over the network.
-    From the menu (no action given) it shows the list and asks.
+    The admin web page: its admins (password, remove, list), its port and
+    who may open it. From the menu (no action given) it shows the admins
+    and asks.
     """
-    accounts = secretspace_server.AccountStore(store_dir(args))
     action, name = getattr(args, "admin_action", None), \
         getattr(args, "name", None)
     if action is None:
-        admin_list(accounts, say)
-        answer = ask("Type add NAME or remove NAME, or Enter to go back: "
-                     ).strip().split(None, 1)
-        if len(answer) != 2 or answer[0].lower() not in ("add", "remove"):
+        admin_list(args, say)
+        answer = ask("Type password NAME, remove NAME, port N or networks "
+                     "CIDRS, or Enter to go back: ").strip().split(None, 1)
+        if len(answer) != 2 or answer[0].lower() not in (
+                "password", "remove", "port", "networks"):
             if answer:
-                say("Nothing changed: type add NAME or remove NAME.")
+                say("Nothing changed: type password NAME, remove NAME, "
+                    "port N or networks CIDRS.")
             return
         action, name = answer[0].lower(), answer[1].strip()
     if action == "list":
-        admin_list(accounts, say)
-    elif action == "add":
-        problem = admin_add(accounts, name, args.platform, say)
-        if problem:
-            sys.exit(problem)
+        admin_list(args, say)
+    elif action == "password":
+        admin_password(args, name, ask, say)
+    elif action == "remove":
+        admin_remove(args, name, say)
+    elif action == "port":
+        admin_port(args, name, say, run)
     else:
-        admin_remove(accounts, name, args.platform, say)
+        admin_networks(args, name, say, run)
+
+
+# ---------------------------------------------------------------------------
+# The admin page's privileged helper
+# ---------------------------------------------------------------------------
+HELPER_SERVICE = "secretspace-admin-helper"
+HELPER_TASK_NAME = "SecretSpace Admin Helper"
+#: Windows: where an update's installer is downloaded (SYSTEM only).
+UPDATE_DIR = "admin-update"
+INSTALLER = "SecretSpace-Server-Installer.exe"
+SUMS = "SHA256SUMS.txt"
+#: The largest installer the helper downloads.
+INSTALLER_MAX = 200 * 1024 * 1024
+#: The fields a request may have.
+HELPER_FIELDS = {"action", "args", "admin", "address"}
+
+
+def _no_questions(prompt):
+    raise SystemExit("The helper cannot answer questions; run the setup on "
+                     "the server instead.")
+
+
+def restart_for_helper(run, platform):
+    """Restart the server, after the helper has answered the page."""
+    if platform == "windows":
+        run(["schtasks", "/End", "/TN", TASK_NAME])
+        run(["schtasks", "/Run", "/TN", TASK_NAME])
+    else:
+        run(["systemctl", "restart", SERVICE])
+
+
+def _fetch(url, limit=1_000_000):
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "SecretSpace-Server", "Accept": "*/*"})
+    with urllib.request.urlopen(request, timeout=60) as answer:
+        data = answer.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{url} is larger than expected.")
+    return data
+
+
+def _launch_detached(argv):
+    """Windows: start the installer so that it outlives the helper (it ends
+    the helper's task before it replaces the program)."""
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0x8) |
+             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200) |
+             getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x1000000))
+    subprocess.Popen(argv, creationflags=flags, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+
+
+def update_linux(run):
+    """apt: refresh the lists, then upgrade the package in a unit of its
+    own (systemd-run), which outlives this helper when the package restarts
+    it."""
+    result = run(["apt-get", "update", "-q"])
+    if not ok(result):
+        return False, ("apt-get update failed: "
+                       f"{(result.stderr if result else '').strip()[-500:]}")
+    result = run(["systemd-run", "--unit", "secretspace-server-update",
+                  "--collect", "--setenv=DEBIAN_FRONTEND=noninteractive",
+                  "/usr/bin/apt-get", "install", "--only-upgrade", "-y", "-q",
+                  "secretspace-server"])
+    if not ok(result):
+        return False, ("Could not start the update: "
+                       f"{(result.stderr if result else '').strip()[-500:]}")
+    return True, ("The update runs now (secretspace-server-update). If there "
+                  "is a newer version, the server restarts with it; reload "
+                  "this page in a minute.")
+
+
+def update_windows(run, config_dir, fetch=_fetch, launch=_launch_detached,
+                   current=None):
+    """
+    The newest release of SecretSpace-Server-Windows: its installer, checked
+    against the SHA-256 in the release's SHA256SUMS.txt, downloaded into a
+    folder only SYSTEM and administrators may open, and run silently.
+    """
+    repo = secretspace_server.RELEASE_REPOS["windows"]
+    current = secretspace_server.SERVER_VERSION if current is None else current
+    try:
+        release = json.loads(fetch(f"https://api.github.com/repos/{repo}"
+                                   "/releases/latest").decode("utf-8"))
+        tag = str(release.get("tag_name", ""))
+        version = tag[1:] if tag.startswith("v") else tag
+        if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version):
+            return False, f"The newest release has no version number: {tag!r}."
+        if secretspace_server.version_tuple(version) <= \
+                secretspace_server.version_tuple(current):
+            return True, f"Up to date: {current or '?'} (newest {version})."
+        assets = {a.get("name"): a.get("browser_download_url", "")
+                  for a in release.get("assets", []) if isinstance(a, dict)}
+        prefix = f"https://github.com/{repo}/releases/download/"
+        if not all(str(assets.get(n, "")).startswith(prefix)
+                   for n in (INSTALLER, SUMS)):
+            return False, (f"The release {version} has no {INSTALLER} and "
+                           f"{SUMS}: nothing was installed.")
+        sums = fetch(assets[SUMS]).decode("utf-8", "replace")
+        expected = ""
+        for line in sums.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("*") == INSTALLER and \
+                    re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                expected = parts[0].lower()
+        if not expected:
+            return False, f"{SUMS} names no {INSTALLER}: nothing was installed."
+        data = fetch(assets[INSTALLER], INSTALLER_MAX)
+    except (OSError, ValueError) as e:
+        return False, f"The release could not be downloaded: {e}"
+    if hashlib.sha256(data).hexdigest() != expected:
+        return False, (f"The downloaded {INSTALLER} does not match its "
+                       f"SHA-256 in {SUMS}: nothing was installed.")
+    folder = os.path.join(config_dir, UPDATE_DIR)
+    os.makedirs(folder, exist_ok=True)
+    run(["icacls", folder, "/inheritance:r", "/grant:r",
+         f"{SID_SYSTEM}:(OI)(CI)F", f"{SID_ADMINS}:(OI)(CI)F"])
+    path = os.path.join(folder, f"SecretSpace-Server-Installer-{version}.exe")
+    write_atomic(path, data)
+    launch([path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+    return True, (f"Installing SecretSpace Server {version} now; the server "
+                  "restarts by itself. Reload this page in a minute.")
+
+
+def helper_dispatch(request, config_dir, platform, run=_run, setup=None,
+                    update=None):
+    """
+    One request of the admin page: checked against the allow-list
+    (secretspace_server.check_helper_request), then carried out with the
+    commands of this file -- never through a shell. Returns (reply, then):
+    ``then`` is the restart to run once the reply has gone, or None.
+    """
+    if not isinstance(request, dict) or set(request) - HELPER_FIELDS:
+        return {"ok": False, "message": "That is not a request the helper "
+                                        "takes."}, None
+    action = request.get("action")
+    try:
+        args = secretspace_server.check_helper_request(
+            action, request.get("args", []))
+    except ValueError as e:
+        return {"ok": False, "message": str(e)}, None
+    said = []
+
+    def setup_command(argv):
+        try:
+            (setup or main)(["--config-dir", config_dir, "--platform",
+                             platform, "--defer-restart", *argv],
+                            ask=_no_questions, say=said.append, run=run)
+            return True
+        except SystemExit as stop:
+            if stop.code not in (None, 0):
+                said.append(str(stop.code))
+                return False
+            return True
+
+    def answer(done, then=None):
+        return ({"ok": bool(done), "message": "\n".join(said).strip()},
+                then if done else None)
+
+    def restart():
+        restart_for_helper(run, platform)
+
+    if action == "set-port":
+        kind, port = args
+        if kind == "sync":
+            return answer(setup_command(["setup", "--keep", "--port", port]),
+                          restart)
+        return answer(setup_command(["admin", "port", port]), restart)
+    if action in ("firewall-allow", "firewall-remove"):
+        settings = read_settings(os.path.join(config_dir, "sync.env"))
+        if "HOST" not in settings or "PORT" not in settings:
+            return {"ok": False, "message": "The server is not set up yet."}, None
+        current, _ = check_allow(settings.get("ALLOW_FROM"))
+        current = current or []
+        if action == "firewall-allow":
+            if args[0] in current:
+                return {"ok": True, "message": f"{args[0]} is let in "
+                                               "already."}, None
+            new = [*current, args[0]]
+        else:
+            if args[0] not in current:
+                return {"ok": False, "message": f"{args[0]} is not on the "
+                                                "list."}, None
+            new = [a for a in current if a != args[0]]
+        return answer(setup_command(["setup", "--keep", "--allow-from",
+                                     ",".join(new) or "none"]))
+    if action == "tls-new":
+        extra = ["--add-name", args[0]] if args else []
+        return answer(setup_command(["tls", "on", "--yes", *extra]), restart)
+    if action == "restart":
+        return {"ok": True, "message": "Restarting the server: this page is "
+                                       "back in a few seconds."}, restart
+    # update
+    if update is not None:
+        done, message = update()
+    elif platform == "windows":
+        done, message = update_windows(run, config_dir)
+    else:
+        done, message = update_linux(run)
+    return {"ok": done, "message": message}, None
+
+
+def _log_helper(request, reply):
+    """One line per request, to the journal (Linux) or the task's log."""
+    who = request.get("admin", "?") if isinstance(request, dict) else "?"
+    where = request.get("address", "?") if isinstance(request, dict) else "?"
+    what = request.get("action", "?") if isinstance(request, dict) else "?"
+    print(f"{secretspace_server.utc_now()} {what} "
+          f"{json.dumps(request.get('args', []) if isinstance(request, dict) else [])} "
+          f"by {who} from {where}: {'done' if reply.get('ok') else 'refused'}")
+    sys.stdout.flush()
+
+
+def _read_request(data):
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+# -- Linux: a Unix socket ---------------------------------------------------
+def peer_uid(conn):
+    """The user id of the process at the other end of a Unix socket."""
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                            struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1]
+
+
+def helper_connection(conn, allowed_uids, config_dir, run=_run,
+                      dispatch=helper_dispatch, uid_of=peer_uid):
+    """Answer one connection on the helper's socket. Returns what to run
+    after the answer has gone (a restart), or None."""
+    conn.settimeout(15)
+    try:
+        uid = uid_of(conn)
+    except OSError:
+        uid = None
+    if uid not in allowed_uids:
+        reply, then = {"ok": False, "message": "Not allowed."}, None
+        request = {}
+    else:
+        data = b""
+        try:
+            while b"\n" not in data and len(data) <= \
+                    secretspace_server.HELPER_MESSAGE_MAX:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            data = b""
+        request = _read_request(data.split(b"\n", 1)[0]) \
+            if len(data) <= secretspace_server.HELPER_MESSAGE_MAX else None
+        if request is None:
+            reply, then = {"ok": False, "message": "The request cannot be "
+                                                   "read."}, None
+        else:
+            reply, then = dispatch(request, config_dir, "linux", run)
+    _log_helper(request if isinstance(request, dict) else {}, reply)
+    try:
+        conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+    except OSError:
+        pass
+    return then
+
+
+def serve_helper_socket(path, config_dir, run=_run):
+    """Linux, as root: listen on ``path`` (root:secretspace, 0660) and take
+    one request at a time, from root or the service account only."""
+    import grp
+    import pwd
+    allowed = {0}
+    gid = None
+    try:
+        allowed.add(pwd.getpwnam(SERVICE_USER).pw_uid)
+        gid = grp.getgrnam(SERVICE_USER).gr_gid
+    except KeyError:
+        print(f"There is no user {SERVICE_USER}: only root may use the helper.")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    old = os.umask(0o177)
+    try:
+        listener.bind(path)
+    finally:
+        os.umask(old)
+    if gid is not None:
+        os.chown(path, 0, gid)
+        os.chmod(path, 0o660)
+    listener.listen(4)
+    print(f"SecretSpace admin helper on {path}")
+    sys.stdout.flush()
+    while True:
+        conn, _ = listener.accept()
+        with conn:
+            then = helper_connection(conn, allowed, config_dir, run)
+        if then is not None:
+            time.sleep(1)               # let the page show the answer first
+            then()
+
+
+# -- Windows: request files ----------------------------------------------------
+REQUEST_NAME = re.compile(r"[0-9a-f]{32}\.json")
+
+
+def helper_folders(run, config_dir):
+    """The request folder (the server may write, nobody else but SYSTEM and
+    administrators) and the reply folder (the server may read)."""
+    requests = os.path.join(config_dir, secretspace_server.HELPER_REQUESTS)
+    replies = os.path.join(config_dir, secretspace_server.HELPER_REPLIES)
+    for path, service in ((requests, "M"), (replies, "RX")):
+        os.makedirs(path, exist_ok=True)
+        run(["icacls", path, "/inheritance:r", "/grant:r",
+             f"{SID_SYSTEM}:(OI)(CI)F", f"{SID_ADMINS}:(OI)(CI)F",
+             f"{SID_LOCAL_SERVICE}:(OI)(CI){service}"])
+    return requests, replies
+
+
+def process_helper_requests(config_dir, run=_run, dispatch=helper_dispatch,
+                            clock=time.time, sleep=time.sleep):
+    """Windows: answer every request file waiting now. Returns how many."""
+    requests = os.path.join(config_dir, secretspace_server.HELPER_REQUESTS)
+    replies = os.path.join(config_dir, secretspace_server.HELPER_REPLIES)
+    try:
+        names = sorted(os.listdir(requests))
+    except OSError:
+        return 0
+    afterwards, answered = [], 0
+    for name in names:
+        path = os.path.join(requests, name)
+        if not REQUEST_NAME.fullmatch(name):
+            # A request being written (.part) gets a minute; anything else
+            # is not a request.
+            try:
+                if not name.endswith(".part") or \
+                        clock() - os.path.getmtime(path) > 60:
+                    os.remove(path)
+            except OSError:
+                pass
+            continue
+        try:
+            with open(path, "rb") as f:
+                data = f.read(secretspace_server.HELPER_MESSAGE_MAX + 1)
+        except OSError:
+            continue
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        request = _read_request(data) \
+            if len(data) <= secretspace_server.HELPER_MESSAGE_MAX else None
+        if request is None:
+            reply, then = {"ok": False, "message": "The request cannot be "
+                                                   "read."}, None
+        else:
+            reply, then = dispatch(request, config_dir, "windows", run)
+        _log_helper(request if isinstance(request, dict) else {}, reply)
+        os.makedirs(replies, exist_ok=True)
+        write_atomic(os.path.join(replies, name),
+                     json.dumps(reply).encode("utf-8"))
+        answered += 1
+        if then is not None:
+            afterwards.append(then)
+    try:
+        for name in os.listdir(replies):
+            path = os.path.join(replies, name)
+            if clock() - os.path.getmtime(path) > 600:
+                os.remove(path)
+    except OSError:
+        pass
+    if afterwards:
+        sleep(2)                        # the page reads the answer first
+        for then in afterwards:
+            then()
+    return answered
+
+
+def serve_helper_files(config_dir, run=_run, sleep=time.sleep):
+    helper_folders(run, config_dir)
+    print("SecretSpace admin helper: watching "
+          f"{os.path.join(config_dir, secretspace_server.HELPER_REQUESTS)}")
+    sys.stdout.flush()
+    while True:
+        process_helper_requests(config_dir, run)
+        sleep(1)
+
+
+def helper_command(frozen=None, executable=None):
+    """(program, arguments before ours) that run this setup: the Windows
+    helper task runs `SecretSpace-Server-Setup.exe admin-helper`."""
+    frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+    executable = executable or sys.executable
+    if frozen:
+        return os.path.join(os.path.dirname(executable),
+                            "SecretSpace-Server-Setup.exe"), []
+    return executable, [os.path.abspath(__file__)]
+
+
+def install_helper_task(run, config_dir):
+    """Windows: the helper's folders and its task (SYSTEM, at startup, kept
+    running), started now. Returns what happened."""
+    helper_folders(run, config_dir)
+    program, prefix = helper_command()
+    arguments = subprocess.list2cmdline([*prefix, "--config-dir", config_dir,
+                                         "admin-helper"])
+    result = run(powershell(
+        f"$a = New-ScheduledTaskAction -Execute {ps_quote(program)} "
+        f"-Argument {ps_quote(arguments)}; "
+        "$t = New-ScheduledTaskTrigger -AtStartup; "
+        "$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit "
+        "([TimeSpan]::Zero) -AllowStartIfOnBatteries "
+        "-DontStopIfGoingOnBatteries -StartWhenAvailable "
+        "-RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1); "
+        "$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' "
+        "-LogonType ServiceAccount -RunLevel Highest; "
+        f"Register-ScheduledTask -TaskName {ps_quote(HELPER_TASK_NAME)} "
+        "-Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null; "
+        f"Start-ScheduledTask -TaskName {ps_quote(HELPER_TASK_NAME)}"))
+    if ok(result):
+        return "Admin helper: the task runs (SYSTEM)."
+    return ("Admin helper: could not create its task: "
+            f"{(result.stderr if result else '').strip()}")
+
+
+def cmd_admin_helper(args, ask=input, say=print, run=_run):
+    """The helper itself (the system runs it, not a person)."""
+    if args.platform == "windows":
+        serve_helper_files(args.config_dir, run)
+    else:
+        serve_helper_socket(args.socket or secretspace_server.HELPER_SOCKET,
+                            args.config_dir, run)
 
 
 #: What the menu offers, in order: (label, command).
@@ -1280,7 +1909,7 @@ MENU = (("Change network, port or allowed addresses", "setup"),
         ("Replace the token", "new-token"),
         ("Show the token", "show-token"),
         ("Turn HTTPS on (a new certificate)", "tls"),
-        ("Server admins (who may use the admin window)", "admin"))
+        ("Admin web page (admins, port)", "admin"))
 
 
 def cmd_menu(args, ask=input, say=print, run=_run):
@@ -1325,7 +1954,7 @@ def cmd_menu(args, ask=input, say=print, run=_run):
 COMMANDS = {"setup": cmd_setup, "new-token": cmd_new_token,
             "show-token": cmd_show_token, "remove": cmd_remove,
             "menu": cmd_menu, "migrate": cmd_migrate, "tls": cmd_tls,
-            "admin": cmd_admin}
+            "admin": cmd_admin, "admin-helper": cmd_admin_helper}
 
 
 def is_admin(platform):
@@ -1363,6 +1992,10 @@ def parse_args(argv):
     parser.add_argument("--pause", action="store_true",
                         help="wait for Enter at the end (for a console "
                              "window that would otherwise close)")
+    # The admin page's helper runs the commands with this: it restarts the
+    # server itself, once the page has its answer.
+    parser.add_argument("--defer-restart", action="store_true",
+                        help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
     setup = sub.add_parser("setup", help="address, port, firewall (default)")
     setup.add_argument("--host", help="listen address; skips the question")
@@ -1396,23 +2029,38 @@ def parse_args(argv):
                      default="on")
     tls.add_argument("--yes", action="store_true",
                      help="do not ask for confirmation")
-    admin = sub.add_parser("admin", help="who may use the Server admin "
-                           "window of the app (off until one is added)")
+    tls.add_argument("--add-name", metavar="HOST",
+                     help="also make the certificate for this address or "
+                          "host name")
+    admin = sub.add_parser("admin", help="the admin web page: its admins "
+                           "and its port")
     admin.add_argument("--store", help="the vault store (default: "
                        "/var/lib/secretspace/store, or the store folder "
                        "beside sync.env on Windows)")
     admin_sub = admin.add_subparsers(dest="admin_action", required=True)
-    admin_sub.add_parser("add", help="make an account on this server an "
-                         "admin").add_argument("name", metavar="NAME",
-                                               help="its exact username")
-    admin_sub.add_parser("remove", help="take an account off the "
-                         "list").add_argument("name", metavar="NAME")
-    admin_sub.add_parser("list", help="show the admins")
+    password = admin_sub.add_parser("password", help="set the password of a "
+                                    "web admin (adds it when new)")
+    password.add_argument("name", metavar="NAME", help="the admin's name")
+    password.add_argument("--password-stdin", action="store_true",
+                          help="read the password from one line of standard "
+                               "input instead of asking (for scripts)")
+    admin_sub.add_parser("remove", help="take a web admin "
+                         "away").add_argument("name", metavar="NAME")
+    admin_sub.add_parser("list", help="show the web admins")
+    admin_sub.add_parser("port", help="the admin page's port (443; 0 turns "
+                         "it off)").add_argument("name", metavar="PORT")
+    admin_sub.add_parser("networks", help="who may open the page: CIDRs, "
+                         "comma-separated, or default (the private "
+                         "ranges)").add_argument("name", metavar="CIDRS")
+    # The admin page's privileged helper: the system runs it, not a person.
+    helper = sub.add_parser("admin-helper")
+    helper.add_argument("--socket", help=argparse.SUPPRESS)
     # No command means setup, with every question asked.
     parser.set_defaults(command="setup", host=None, port=None, keep=False,
                         allow_from=None, yes=False, dry_run=False, undo=False,
                         root="", action=None, admin_action=None, name=None,
-                        store=None)
+                        store=None, password_stdin=False, add_name=None,
+                        socket=None)
     args = parser.parse_args(argv)
     args.default_dir = args.config_dir is None
     if args.config_dir is None:

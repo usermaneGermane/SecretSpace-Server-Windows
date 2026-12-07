@@ -59,6 +59,12 @@ jobs:
           if (-not (Test-Path "$data\token")) { throw "no token in $data" }
           schtasks /Query /TN "SecretSpace Sync Server" | Out-Host
           if ($LASTEXITCODE) { throw "no scheduled task" }
+          # The admin web page's helper: its SYSTEM task and its folders.
+          schtasks /Query /TN "SecretSpace Admin Helper" /V /FO LIST | Out-Host
+          if ($LASTEXITCODE) { throw "no admin helper task" }
+          foreach ($d in 'admin-requests', 'admin-replies') {
+            if (-not (Test-Path "$data\$d")) { throw "no $d folder" }
+          }
 
           $health = $null
           foreach ($try in 1..30) {
@@ -78,6 +84,8 @@ jobs:
           if (Test-Path "$app\SecretSpace-Server.exe") { throw "not uninstalled" }
           schtasks /Query /TN "SecretSpace Sync Server" 2>$null | Out-Null
           if (-not $LASTEXITCODE) { throw "the task is still there" }
+          schtasks /Query /TN "SecretSpace Admin Helper" 2>$null | Out-Null
+          if (-not $LASTEXITCODE) { throw "the admin helper task is still there" }
           # The vaults stay: uninstalling never deletes ProgramData.
           if (-not (Test-Path "$data\token")) { throw "uninstalling deleted $data" }
           $global:LASTEXITCODE = 0

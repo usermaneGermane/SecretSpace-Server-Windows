@@ -22,6 +22,10 @@ install. See README.md for deployment.
 """
 
 import collections
+import csv
+import html
+import io
+import ipaddress
 import os
 import platform
 import re
@@ -34,10 +38,12 @@ import hmac
 import base64
 import hashlib
 import argparse
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -324,16 +330,12 @@ AUDIT_ROTATE_BYTES = 2 * 1024 * 1024
 #: Lines an owner is sent when asking for a vault's log.
 AUDIT_LINES_SENT = 200
 
-#: The server admin API (Windows 4.14 / Linux 2.12 apps). Who may use it is in
-#: <store>/_v2/ADMINS_FILE, which only `secretspace-setup admin` writes, as
-#: root on the server: nobody can make themselves an admin over the network.
-ADMINS_FILE = "admins.json"
 #: The sign-up code an admin set (<store>/_v2/SIGNUP_FILE). Without the file
 #: the server's token is the sign-up code, as before 2.5.0 / 2.4.0.
 SIGNUP_FILE = "signup.json"
 #: Access-log lines kept in memory for an admin to read (since the start).
 RECENT_LOG_LINES = 500
-#: The longest admin log asked for at once.
+#: The longest admin log shown at once.
 ADMIN_LOG_LINES = 1000
 
 #: Vaults an account may make besides its personal one. Whoever holds the
@@ -1422,21 +1424,11 @@ class AccountStore:
         members = self._read_json(self._members_path(vault_id)) or {}
         return int(members.get("key_generation", 0))
 
-    # -- the server admin (DESIGN-ADMIN.md) -----------------------------------------
-    def admins(self) -> list:
-        """The accounts that may use the admin API; [] when admin is off."""
-        try:
-            data = self._read_json(os.path.join(self.root, ADMINS_FILE)) or {}
-        except (OSError, ValueError):
-            return []
-        names = data.get("admins") if isinstance(data, dict) else None
-        return [n for n in names or [] if isinstance(n, str) and valid_username(n)]
-
-    def set_admins(self, names: list) -> None:
-        """Only for secretspace-setup, on the server itself."""
-        os.makedirs(self.root, exist_ok=True)
-        self._write_json(os.path.join(self.root, ADMINS_FILE),
-                         {"admins": sorted(set(names), key=str.lower)})
+    # -- the server admin web page (DESIGN-ADMIN-WEB.md) ------------------------
+    @property
+    def admin_users(self) -> "AdminUsers":
+        """The web admins (<store>/_v2/admin_web.json)."""
+        return AdminUsers(self.root)
 
     def signup(self):
         """The sign-up code an admin set: {"open", "code"}, or None when none
@@ -1488,8 +1480,9 @@ class AccountStore:
                     pass
         return total
 
-    def _last_logins(self) -> dict:
-        """username -> when it last logged in, from the log of logins."""
+    def _last_logins(self, event: str = "login") -> dict:
+        """name -> when it last logged in, from the log of logins (``event``
+        "admin_login" for the web admins)."""
         found = {}
         for path in (self._audit_path() + ".1", self._audit_path()):
             try:
@@ -1499,14 +1492,13 @@ class AccountStore:
                             line = json.loads(text)
                         except ValueError:
                             continue
-                        if isinstance(line, dict) and line.get("event") == "login":
+                        if isinstance(line, dict) and line.get("event") == event:
                             found[line.get("by", "")] = line.get("at", "")
             except OSError:
                 pass
         return found
 
     def admin_accounts(self) -> list:
-        admins = {n.lower() for n in self.admins()}
         logins = self._last_logins()
         out = []
         for name in self.usernames():
@@ -1518,8 +1510,89 @@ class AccountStore:
                         "vaults": len(vaults),
                         "bytes": sum(self._vault_bytes(v) for v in vaults),
                         "disabled": bool(record.get("disabled")),
-                        "admin": name.lower() in admins})
+                        "pq_keys": bool(record.get("mlkem_public"))})
         return out
+
+    def admin_vaults(self) -> list:
+        """Every vault as the admin page shows it: what the server itself
+        knows. A vault's name is sealed under its key, so it is not here."""
+        try:
+            ids = sorted(n for n in os.listdir(self.vaults.root) if VAULT_ID.match(n))
+        except OSError:
+            return []
+        out = []
+        for vault_id in ids:
+            try:
+                members = self._read_json(self._members_path(vault_id)) or {}
+            except (OSError, ValueError):
+                members = {}
+            people = members.get("members", {}) if isinstance(members, dict) else {}
+            kind = members.get("kind", "personal")
+            rows = [{"username": n, "role": m.get("role", "owner"),
+                     "wrap": _wrap_kind(m.get("wrapped_key", ""))}
+                    for n, m in sorted(people.items(), key=lambda kv: kv[0].lower())]
+            if kind == "personal":
+                pq = "personal"          # its key is in the account's keyset
+            else:
+                pq = "yes" if rows and all(r["wrap"] == "pq" for r in rows) else "no"
+            meta = self.vaults.meta(vault_id)
+            out.append({"id": vault_id, "kind": kind,
+                        "owners": [r["username"] for r in rows if r["role"] == "owner"],
+                        "members": rows,
+                        "key_generation": int(members.get("key_generation", 0) or 0),
+                        "post_quantum": pq, "bytes": self._vault_bytes(vault_id),
+                        "revision": meta["revision"],
+                        "updated_at": meta.get("updated_at", "")})
+        return out
+
+    def admin_remove_member(self, vault_id: str, name: str) -> None:
+        """
+        The admin takes an account out of a shared vault, as deleting the
+        account does: it no longer gets the vault, and its place and its
+        wrapped key go. The key is not changed (the server cannot): an owner
+        gives the vault a new key from a device afterwards.
+        """
+        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+            raise V2Error(404, "There is no such vault.")
+        with _lock:
+            members = self._read_json(self._members_path(vault_id))
+            if not members:
+                raise V2Error(404, "There is no such vault.")
+            if members.get("kind") == "personal":
+                raise V2Error(400, "A personal vault has one member, its "
+                                   "account: it goes when the account is "
+                                   "deleted.")
+            people = members.get("members", {})
+            if name not in people:
+                raise V2Error(404, f"{name} is not a member of this vault.")
+            if len(people) == 1:
+                raise V2Error(409, f"{name} is the only member of this vault: "
+                                   "delete the vault instead.")
+            if self._owners(members) == [name]:
+                raise V2Error(409, f"{name} is the only owner of this vault. "
+                                   "Make another member an owner first (on a "
+                                   "device), or delete the vault.")
+            del people[name]
+            self._write_json(self._members_path(vault_id), members)
+            self._unlist(name, vault_id)
+
+    def admin_delete_vault(self, vault_id: str) -> None:
+        """The admin deletes a shared vault (kept in _v2/deleted)."""
+        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id) or \
+                not os.path.isdir(os.path.join(self.vaults.root, vault_id)):
+            raise V2Error(404, "There is no such vault.")
+        self.delete_vault("", vault_id)
+
+    def store_bytes(self) -> int:
+        """The size of the whole store (<store>), in bytes."""
+        total = 0
+        for folder, _, files in os.walk(os.path.dirname(self.root)):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(folder, name))
+                except OSError:
+                    pass
+        return total
 
     def set_disabled(self, name: str, disabled: bool) -> None:
         """An admin turns an account off (or on again); its sessions end."""
@@ -1708,7 +1781,11 @@ class Handler(BaseHTTPRequestHandler):
             # 12-word phrase (2.0.0-alpha.4). "signed-keys" = a signature is
             # kept with every wrapped vault key (2.0.0-alpha.5). "format-2" =
             # accounts and vaults in the format SecretSpace 4 writes (2.1.0).
-            # "admin" = the server admin API (Linux 2.5.0 / Windows 2.4.0).
+            # "admin" = the server admin API (Linux 2.5.0 / Windows 2.4.0);
+            # from 5.1.0 it only answers 410 with the address of the admin
+            # web page, and stays listed so that a 5.0 app's Server admin
+            # button still asks and shows that answer. "admin-web" = the
+            # admin web page (5.1.0).
             # "pq1" = post-quantum account keys (PUT /v2/me/pq-keys) and
             # post-quantum wrapped vault keys (Linux 2.6.0 / Windows 2.5.0).
             # "pq2" = an ML-DSA signature beside each vault key's Ed25519 one
@@ -1723,7 +1800,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
-                                                 "pq2", "pq-only"]})
+                                                 "pq2", "pq-only",
+                                                 "admin-web"]})
         if self._refused():
             return None
         if self._is_v2():
@@ -1971,14 +2049,19 @@ class Handler(BaseHTTPRequestHandler):
             accounts.audit(None, "account_created", made["username"], address)
             return self._send(201, made)
 
+        # The admin API of the 5.0 apps' Server admin window is gone: the
+        # server is managed on its own web page from 5.1.0. Such an app is
+        # told where (410), logged in or not.
+        if parts and parts[0] == "admin":
+            return self._error(410, admin_moved_message(
+                self.headers.get("Host", ""),
+                getattr(self.server, "admin_port", DEFAULT_ADMIN_PORT)))
+
         # -- everything else needs a session -------------------------------
         token = self._bearer()
         username = accounts.session_user(token)
         if username is None:
             return self._error(401, "Not logged in, or the login has expired.")
-
-        if parts and parts[0] == "admin":
-            return self._v2_admin(accounts, method, parts[1:], username, address)
 
         if route == ("GET", "me", 1):
             return self._send(200, accounts.me(username))
@@ -2070,93 +2153,6 @@ class Handler(BaseHTTPRequestHandler):
                                         check=check, stored=stored)
         return self._error(404, "No such endpoint.")
 
-    def _v2_admin(self, accounts, method, parts, admin, address):
-        """/v2/admin/...: only for an account on the server's admin list."""
-        admins = accounts.admins()
-        if not admins:
-            return self._error(403, "Admin is off on this server. To turn it "
-                                    "on, run on the server: "
-                                    + admin_add_command(admin))
-        if admin.lower() not in {name.lower() for name in admins}:
-            return self._error(403, f"{admin} is not an admin of this server. "
-                                    "On the server: " + admin_add_command(admin))
-        what = (method, parts[0] if parts else "", len(parts))
-        if what == ("GET", "status", 1):
-            return self._send(200, self._admin_status(accounts, admins))
-        if what == ("GET", "accounts", 1):
-            return self._send(200, {"accounts": accounts.admin_accounts()})
-        if what[1] == "accounts" and len(parts) in (2, 3):
-            name = parts[1]
-            if not valid_username(name) or accounts.account(name) is None:
-                return self._error(404, "There is no such account.")
-            known = (method == "POST" and len(parts) == 3 and
-                     parts[2] in ("disable", "enable")) or                 (method == "DELETE" and len(parts) == 2)
-            if not known:
-                return self._error(404, "No such endpoint.")
-            if name.lower() == admin.lower():
-                return self._error(400, "An admin cannot do that to their own "
-                                        "account here.")
-            if method == "POST":
-                accounts.set_disabled(name, parts[2] == "disable")
-                accounts.audit(None, "admin_" + parts[2], admin, address, account=name)
-                return self._send(200, {})
-            done = accounts.delete_account(name)
-            accounts.audit(None, "admin_delete", admin, address, account=name)
-            return self._send(200, done)
-        if what == ("GET", "signup", 1):
-            return self._send(200, self._admin_signup(accounts))
-        if what == ("POST", "signup", 1):
-            body = self._read_body()
-            if body is None:
-                return None
-            action = body.get("action")
-            if action == "new":
-                accounts.new_signup_code()
-                accounts.audit(None, "admin_signup_new", admin, address)
-            elif action == "off":
-                accounts.close_signup()
-                accounts.audit(None, "admin_signup_off", admin, address)
-            else:
-                return self._error(400, 'The action is "new" or "off".')
-            return self._send(200, self._admin_signup(accounts))
-        if what == ("GET", "log", 1):
-            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-            try:
-                limit = int((query.get("limit") or ["200"])[0])
-            except ValueError:
-                limit = 200
-            limit = max(1, min(limit, ADMIN_LOG_LINES))
-            recent = list(getattr(self.server, "recent_log", []))
-            return self._send(200, {"events": accounts.login_log(limit),
-                                    "access": recent[::-1][:limit]})
-        return self._error(404, "No such endpoint.")
-
-    def _admin_signup(self, accounts) -> dict:
-        signup = accounts.signup()
-        if signup is None:
-            return {"open": True, "code": self.server.token, "source": "token"}
-        return {"open": signup["open"], "code": signup["code"], "source": "admin"}
-
-    def _admin_status(self, accounts, admins) -> dict:
-        try:
-            disk = shutil.disk_usage(accounts.root)
-            disk = {"free": disk.free, "total": disk.total}
-        except OSError:
-            disk = {}
-        tls = {"on": False}
-        cert = getattr(self.server, "tls_cert", None)
-        if cert:
-            tls = {"on": True, **certificate_facts(cert)}
-        started = getattr(self.server, "started_at", None)
-        return {"version": SERVER_VERSION, "started_at": started or "",
-                "platform": platform.platform(terse=True),
-                "python": platform.python_version(), "disk": disk,
-                "accounts": len(accounts.usernames()),
-                "vaults": accounts.vault_count(), "tls": tls,
-                "min_client": MIN_CLIENT,
-                "signup_open": self._admin_signup(accounts)["open"],
-                "admins": admins}
-
     def _v2_vault_owner_call(self, method, tail, count, member, username):
         """
         The calls about a vault itself rather than what is in it -- its
@@ -2243,6 +2239,1711 @@ class Handler(BaseHTTPRequestHandler):
             return {"run": lambda *a: self._error(404, "No such endpoint."),
                     "anyone": True}
         return None
+
+
+# ===========================================================================
+# The server admin web page (5.1.0, DESIGN-ADMIN-WEB.md)
+# ===========================================================================
+#
+# Its own HTTPS listener (by default on 443), with the sync port's
+# certificate, answering only on the local networks. Web admins are not
+# SecretSpace accounts: each has a name and a password, set on the server
+# with `secretspace-setup admin password NAME` (or by another web admin).
+# Plain server-rendered HTML and a little JavaScript, all from this file.
+#
+# What needs root (the ports, the firewall, a new certificate, an update, a
+# restart) goes to a separate privileged helper that takes only the actions
+# in HELPER_ACTIONS, checked by check_helper_request -- on Linux the
+# secretspace-admin-helper service on a Unix socket, on Windows a SYSTEM task
+# reading request files from a protected folder (secretspace_setup.py).
+
+#: The web admins: <store>/_v2/ADMIN_WEB_FILE, a scrypt hash per name.
+ADMIN_WEB_FILE = "admin_web.json"
+#: scrypt for an admin password: a person's password, so a slow hash.
+ADMIN_SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
+#: n=2^15, r=8 needs 32 MiB, OpenSSL's default ceiling: give it room.
+_ADMIN_MAXMEM = 64 * 1024 * 1024
+ADMIN_PASSWORD_MIN = 12
+ADMIN_PASSWORD_MAX = 256
+VALID_ADMIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+
+#: Where the page listens when nothing says otherwise; 0 turns it off.
+DEFAULT_ADMIN_PORT = 443
+#: Who may open it when admin_networks is not set: this machine and the
+#: private ranges.
+PRIVATE_NETWORKS = ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
+                    "192.168.0.0/16", "fc00::/7", "fe80::/10")
+
+#: A login lasts this long without a click, and this long at most.
+ADMIN_IDLE_SECONDS = 30 * 60
+ADMIN_SESSION_SECONDS = 8 * 3600
+#: Failed logins (and failed password re-asks) per address and per name in
+#: the window before the backoff starts; the first wait, doubled after each
+#: further failure, up to the window.
+ADMIN_MAX_FAILURES = 5
+ADMIN_FAILURE_WINDOW = 15 * 60
+ADMIN_BACKOFF_SECONDS = 30
+
+ADMIN_COOKIE = "__Host-ssadmin"
+#: The login form's own token (there is no session yet to hold one).
+ADMIN_LOGIN_COOKIE = "__Host-sslogin"
+ADMIN_CSP = ("default-src 'self'; frame-ancestors 'none'; form-action 'self'; "
+             "base-uri 'none'")
+#: The largest form the page takes.
+ADMIN_FORM_MAX = 64 * 1024
+
+#: Where "check for update" asks.
+RELEASE_REPOS = {"linux": "usermaneGermane/SecretSpace-Server-Linux",
+                 "windows": "usermaneGermane/SecretSpace-Server-Windows"}
+
+BACKUP_NAME = re.compile(r"secretspace-backup-\d{8}T\d{6}Z\.tar\.gz")
+
+#: The privileged helper: the only actions it takes.
+HELPER_ACTIONS = ("set-port", "firewall-allow", "firewall-remove", "tls-new",
+                  "update", "restart")
+#: Linux: its socket (root:secretspace, 0660).
+HELPER_SOCKET = "/run/secretspace-admin/helper.sock"
+#: Windows: the request and reply folders beside the store.
+HELPER_REQUESTS = "admin-requests"
+HELPER_REPLIES = "admin-replies"
+#: How long the page waits for the helper (an update downloads first).
+HELPER_TIMEOUT = 300
+#: The largest request or reply the helper exchanges.
+HELPER_MESSAGE_MAX = 64 * 1024
+
+_HOSTNAME = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+                       r"[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+                       r"[A-Za-z0-9])?)*")
+
+
+def check_helper_request(action, args) -> list:
+    """
+    The helper's allow-list: ``args`` of ``action`` as they are carried
+    out, or ValueError. Both the page (before it asks) and the helper
+    (before it acts) call it; the helper's call is the one that counts.
+
+    - set-port sync|admin N: the sync port (1024-65535) or the admin page's
+      (1-65535, 0 = off);
+    - firewall-allow CIDR / firewall-remove CIDR: one IPv4 address or
+      network, never everyone (/0);
+    - tls-new [HOST]: a new certificate, also for HOST (an IP address or a
+      DNS name);
+    - update, restart: nothing more.
+    """
+    if not isinstance(action, str) or action not in HELPER_ACTIONS:
+        raise ValueError("That is not an action the helper takes.")
+    if not isinstance(args, list) or len(args) > 2 or \
+            not all(isinstance(a, str) and 0 < len(a) <= 253 for a in args):
+        raise ValueError(f"The arguments of {action} are not valid.")
+    if action == "set-port":
+        if len(args) != 2 or args[0] not in ("sync", "admin") or \
+                not re.fullmatch(r"[0-9]{1,5}", args[1]):
+            raise ValueError("set-port takes sync or admin, and a port number.")
+        port = int(args[1])
+        if args[0] == "sync" and not 1024 <= port <= 65535:
+            raise ValueError("The sync port must be from 1024 to 65535.")
+        if args[0] == "admin" and not 0 <= port <= 65535:
+            raise ValueError("The admin port must be from 1 to 65535, or 0 "
+                             "to turn the page off.")
+        return [args[0], str(port)]
+    if action in ("firewall-allow", "firewall-remove"):
+        if len(args) != 1 or not re.fullmatch(r"[0-9./]{7,18}", args[0]):
+            raise ValueError(f"{action} takes one IPv4 address or network, "
+                             "such as 192.168.0.1 or 10.20.0.0/24.")
+        try:
+            network = ipaddress.IPv4Network(args[0], strict=False)
+        except ValueError:
+            raise ValueError(f"{args[0]} is not an IPv4 address or "
+                             "network.") from None
+        if network.prefixlen == 0:
+            raise ValueError(f"{args[0]} would let everyone in; name the "
+                             "networks.")
+        return [str(network.network_address) if network.prefixlen == 32
+                else str(network)]
+    if action == "tls-new":
+        if not args:
+            return []
+        if len(args) != 1 or "%" in args[0]:
+            raise ValueError("tls-new takes at most one address or host name.")
+        try:
+            return [str(ipaddress.ip_address(args[0]))]
+        except ValueError:
+            pass
+        if not _HOSTNAME.fullmatch(args[0]):
+            raise ValueError(f"{args[0]} is not an IP address or a host name.")
+        return [args[0].lower()]
+    if args:
+        raise ValueError(f"{action} takes no arguments.")
+    return []
+
+
+def parse_admin_networks(text) -> list:
+    """The admin_networks setting as networks: "" or "default" is the
+    private ranges, and "default" in a list adds them ("default,
+    100.64.0.0/10" widens them). ValueError for anything else that is not
+    a CIDR."""
+    parts = [p for p in (text or "").replace(" ", ",").split(",") if p] \
+        or ["default"]
+    parts = [n for p in parts
+             for n in (PRIVATE_NETWORKS if p.lower() == "default" else (p,))]
+    networks = []
+    for part in parts:
+        try:
+            networks.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            raise ValueError(f"{part!r} is not an IP network (CIDR).") from None
+    if not networks:
+        raise ValueError("admin_networks names no network.")
+    return networks
+
+
+def admin_address_allowed(address, networks) -> bool:
+    """Is a request from ``address`` let in by ``networks``?"""
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in network for network in networks
+               if network.version == ip.version)
+
+
+def admin_moved_message(host_header: str, admin_port) -> str:
+    """What a 5.0 app's Server admin window is told (410)."""
+    if not admin_port:
+        return ("Server admin moved to the web page, which is off on this "
+                "server (admin port 0). Turn it on on the server: "
+                "secretspace-setup admin port 443.")
+    host = (host_header or "").strip()
+    if host.startswith("["):
+        host = host[:host.find("]") + 1] if "]" in host else ""
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if not re.fullmatch(r"[A-Za-z0-9.:\[\]-]{1,255}", host or ""):
+        host = "<server>"
+    port = "" if int(admin_port) == 443 else f":{int(admin_port)}"
+    return f"Server admin moved to the web page: https://{host}{port}/admin"
+
+
+# -- web admins --------------------------------------------------------------
+def hash_admin_password(password: str, salt: bytes = None) -> dict:
+    salt = salt or os.urandom(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                            n=ADMIN_SCRYPT["n"], r=ADMIN_SCRYPT["r"],
+                            p=ADMIN_SCRYPT["p"], maxmem=_ADMIN_MAXMEM, dklen=32)
+    return {"salt": _b64(salt), "hash": _b64(digest), **ADMIN_SCRYPT}
+
+
+def admin_password_matches(password: str, stored) -> bool:
+    try:
+        digest = hashlib.scrypt(password.encode("utf-8"),
+                                salt=base64.b64decode(stored["salt"]),
+                                n=int(stored["n"]), r=int(stored["r"]),
+                                p=int(stored["p"]), maxmem=_ADMIN_MAXMEM,
+                                dklen=32)
+        return hmac.compare_digest(digest, base64.b64decode(stored["hash"]))
+    except Exception:
+        return False
+
+
+def admin_password_problem(password, again=None) -> str:
+    """Why a new admin password is refused, or ""."""
+    if not isinstance(password, str) or len(password) < ADMIN_PASSWORD_MIN:
+        return (f"The password must have at least {ADMIN_PASSWORD_MIN} "
+                "characters.")
+    if len(password) > ADMIN_PASSWORD_MAX:
+        return (f"The password can have at most {ADMIN_PASSWORD_MAX} "
+                "characters.")
+    if again is not None and again != password:
+        return "The two passwords are not the same."
+    return ""
+
+
+_admin_file_lock = threading.Lock()
+_dummy_admin_hash = []
+
+
+class AdminUsers:
+    """The web admins, in <store>/_v2/admin_web.json:
+    {"admins": {name: {"scrypt": {...}, "created_at", "changed_at"}}}."""
+
+    def __init__(self, v2_root: str):
+        self.path = os.path.join(v2_root, ADMIN_WEB_FILE)
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        admins = data.get("admins") if isinstance(data, dict) else None
+        if not isinstance(admins, dict):
+            return {}
+        return {n: r for n, r in admins.items()
+                if isinstance(n, str) and VALID_ADMIN.fullmatch(n)
+                and isinstance(r, dict)}
+
+    def _save(self, admins: dict) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        write_atomic(self.path, json.dumps({"admins": admins}, indent=2,
+                                           sort_keys=True).encode("utf-8"))
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    def names(self) -> list:
+        return sorted(self._load(), key=str.lower)
+
+    def records(self) -> dict:
+        """name -> {"created_at", "changed_at"} (no hashes)."""
+        return {n: {"created_at": r.get("created_at", ""),
+                    "changed_at": r.get("changed_at", "")}
+                for n, r in self._load().items()}
+
+    def set_password(self, name: str, password: str) -> bool:
+        """Add a web admin or change its password; True when it was added.
+        ValueError says why it was refused."""
+        if not isinstance(name, str) or not VALID_ADMIN.fullmatch(name):
+            raise ValueError("An admin name is 1 to 32 letters, digits, dots, "
+                             "dashes or underscores, starting with a letter "
+                             "or digit.")
+        problem = admin_password_problem(password)
+        if problem:
+            raise ValueError(problem)
+        with _admin_file_lock:
+            admins = self._load()
+            other = [n for n in admins if n.lower() == name.lower() and n != name]
+            if other:
+                raise ValueError(f"There is a web admin {other[0]} already "
+                                 "(names do not depend on letter case).")
+            added = name not in admins
+            record = admins.get(name) or {"created_at": utc_now()}
+            record["scrypt"] = hash_admin_password(password)
+            record["changed_at"] = utc_now()
+            admins[name] = record
+            self._save(admins)
+        return added
+
+    def remove(self, name: str) -> bool:
+        """Take a web admin away; False when there was none of that name."""
+        with _admin_file_lock:
+            admins = self._load()
+            if name not in admins:
+                return False
+            del admins[name]
+            self._save(admins)
+        return True
+
+    def verify(self, name, password) -> bool:
+        """Is this the admin's password? Takes as long for a name that does
+        not exist, so the answer's timing does not tell which names do."""
+        record = self._load().get(name) if isinstance(name, str) else None
+        stored = record.get("scrypt") if record else None
+        if not _dummy_admin_hash:
+            _dummy_admin_hash.append(hash_admin_password("\0" * 16))
+        ok = admin_password_matches(password if isinstance(password, str)
+                                    else "", stored or _dummy_admin_hash[0])
+        return ok and stored is not None
+
+
+# -- sessions and the login limit ---------------------------------------------
+class AdminSessions:
+    """The page's logins, in memory only: a restart logs everyone out."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self._sessions = {}             # sha256(token) -> session
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _alive(self, session, now) -> bool:
+        return (now - session["created"] < ADMIN_SESSION_SECONDS and
+                now - session["seen"] < ADMIN_IDLE_SECONDS)
+
+    def create(self, name: str, address: str) -> str:
+        token = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
+        now = self.clock()
+        with self._lock:
+            for key in [k for k, s in self._sessions.items()
+                        if not self._alive(s, now)]:
+                del self._sessions[key]
+            self._sessions[self._key(token)] = {
+                "name": name, "address": address, "created": now, "seen": now,
+                "csrf": base64.urlsafe_b64encode(os.urandom(32))
+                .decode("ascii").rstrip("="), "flash": []}
+        return token
+
+    def get(self, token):
+        """The session of ``token``, kept alive, or None."""
+        if not token or len(token) > 100:
+            return None
+        now = self.clock()
+        with self._lock:
+            key = self._key(token)
+            session = self._sessions.get(key)
+            if session is None:
+                return None
+            if not self._alive(session, now):
+                del self._sessions[key]
+                return None
+            session["seen"] = now
+            return session
+
+    def end(self, token) -> None:
+        if token:
+            with self._lock:
+                self._sessions.pop(self._key(token), None)
+
+    def end_for(self, name: str, keep=None) -> None:
+        """End every login of ``name`` except the session ``keep``."""
+        with self._lock:
+            for key in [k for k, s in self._sessions.items()
+                        if s["name"] == name and s is not keep]:
+                del self._sessions[key]
+
+
+class AdminLimiter:
+    """Failed logins (and failed password re-asks) per address and per
+    name: ADMIN_MAX_FAILURES in ADMIN_FAILURE_WINDOW, then a wait that
+    doubles with each further failure."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self._failures = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _keys(address, name):
+        keys = [("address", str(address))]
+        if name:
+            keys.append(("name", str(name).lower()))
+        return keys
+
+    def wait(self, address, name="") -> int:
+        """Seconds until another try is allowed (0: now)."""
+        now = self.clock()
+        longest = 0
+        with self._lock:
+            for key in self._keys(address, name):
+                recent = [t for t in self._failures.get(key, [])
+                          if now - t < ADMIN_FAILURE_WINDOW]
+                self._failures[key] = recent
+                if len(recent) >= ADMIN_MAX_FAILURES:
+                    pause = min(ADMIN_FAILURE_WINDOW, ADMIN_BACKOFF_SECONDS *
+                                2 ** (len(recent) - ADMIN_MAX_FAILURES))
+                    left = recent[-1] + pause - now
+                    if left > 0:
+                        longest = max(longest, int(left) + 1)
+        return longest
+
+    def failed(self, address, name="") -> None:
+        now = self.clock()
+        with self._lock:
+            for key in self._keys(address, name):
+                self._failures.setdefault(key, []).append(now)
+
+    def cleared(self, address, name="") -> None:
+        with self._lock:
+            for key in self._keys(address, name):
+                self._failures.pop(key, None)
+
+
+# -- the helper, seen from the server --------------------------------------------
+class HelperError(Exception):
+    """The helper could not be asked, or did not answer."""
+
+
+class SocketHelper:
+    """Linux: the secretspace-admin-helper service, on its Unix socket."""
+
+    def __init__(self, path: str = HELPER_SOCKET, timeout: float = HELPER_TIMEOUT):
+        self.path = path
+        self.timeout = timeout
+
+    def call(self, request: dict) -> dict:
+        family = getattr(socket, "AF_UNIX", None)
+        if family is None:
+            raise HelperError("This system has no Unix sockets.")
+        try:
+            conn = socket.socket(family, socket.SOCK_STREAM)
+        except OSError as e:
+            raise HelperError(f"The admin helper cannot be reached: {e}") from None
+        try:
+            conn.settimeout(self.timeout)
+            try:
+                conn.connect(self.path)
+            except OSError as e:
+                raise HelperError(
+                    "The admin helper is not running (secretspace-admin-helper"
+                    f".service: {e.strerror or e}). On the server: sudo "
+                    "systemctl enable --now secretspace-admin-helper") from None
+            conn.sendall(json.dumps(request).encode("utf-8") + b"\n")
+            conn.shutdown(socket.SHUT_WR)
+            data = b""
+            while len(data) <= HELPER_MESSAGE_MAX:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError as e:
+            raise HelperError(f"The admin helper did not answer: {e}") from None
+        finally:
+            conn.close()
+        return _helper_reply(data)
+
+
+def _helper_reply(data: bytes) -> dict:
+    try:
+        reply = json.loads(data.decode("utf-8"))
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        raise HelperError("The admin helper's answer cannot be read.")
+    return reply
+
+
+class FileHelper:
+    """Windows: the SecretSpace Admin Helper task (SYSTEM) takes request
+    files from a folder only it, administrators and the server may write,
+    and puts its reply in another."""
+
+    def __init__(self, requests: str, replies: str,
+                 timeout: float = HELPER_TIMEOUT, poll: float = 0.25,
+                 sleep=time.sleep, clock=time.time):
+        self.requests, self.replies = requests, replies
+        self.timeout, self.poll, self.sleep, self.clock = timeout, poll, sleep, clock
+
+    def call(self, request: dict) -> dict:
+        if not os.path.isdir(self.requests):
+            raise HelperError("The admin helper is not set up on this server: "
+                              "run SecretSpace-Server-Installer.exe again.")
+        rid = os.urandom(16).hex()
+        part = os.path.join(self.requests, rid + ".part")
+        try:
+            with open(part, "w", encoding="utf-8") as f:
+                json.dump(request, f)
+            os.replace(part, os.path.join(self.requests, rid + ".json"))
+        except OSError as e:
+            raise HelperError(f"The request cannot be written: {e}") from None
+        reply = os.path.join(self.replies, rid + ".json")
+        deadline = self.clock() + self.timeout
+        while self.clock() < deadline:
+            try:
+                with open(reply, "rb") as f:
+                    data = f.read(HELPER_MESSAGE_MAX + 1)
+                if data:
+                    return _helper_reply(data)
+            except OSError:
+                pass
+            self.sleep(self.poll)
+        try:
+            os.remove(os.path.join(self.requests, rid + ".json"))
+        except OSError:
+            pass
+        raise HelperError("The admin helper did not answer. Check in Task "
+                          "Scheduler that 'SecretSpace Admin Helper' runs.")
+
+
+def default_helper(store_root: str):
+    if os.name == "nt":
+        base = os.path.dirname(os.path.abspath(store_root))
+        return FileHelper(os.path.join(base, HELPER_REQUESTS),
+                          os.path.join(base, HELPER_REPLIES))
+    return SocketHelper()
+
+
+# -- backups and updates -----------------------------------------------------------
+def make_backup(store_root: str, backup_dir: str) -> str:
+    """
+    A copy of the store as backup_dir/secretspace-backup-<UTC>.tar.gz,
+    readable by the service account only. Writes wait while it is made, so
+    the copy is of one moment. The logins in progress (sessions) are left
+    out. Returns the file's name.
+    """
+    os.makedirs(backup_dir, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    name = f"secretspace-backup-{stamp}.tar.gz"
+    path = os.path.join(backup_dir, name)
+    if os.path.exists(path):
+        raise V2Error(409, "A backup was made this second already.")
+
+    def keep(info):
+        parts = info.name.split("/")
+        if parts[1:3] == [V2_DIR, "sessions"] or \
+                os.path.basename(info.name).startswith(".tmp-"):
+            return None
+        return info
+
+    part = path + ".part"
+    with _lock:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as raw:
+                with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+                    tar.add(store_root, arcname="store", filter=keep)
+        except BaseException:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
+    os.replace(part, path)
+    return name
+
+
+def list_backups(backup_dir: str) -> list:
+    """The backups, newest first: {"name", "bytes", "at"}."""
+    try:
+        names = [n for n in os.listdir(backup_dir) if BACKUP_NAME.fullmatch(n)]
+    except OSError:
+        return []
+    out = []
+    for name in sorted(names, reverse=True):
+        try:
+            size = os.path.getsize(os.path.join(backup_dir, name))
+        except OSError:
+            continue
+        stamp = name[len("secretspace-backup-"):-len(".tar.gz")]
+        at = f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}T{stamp[9:11]}:" \
+             f"{stamp[11:13]}:{stamp[13:15]}Z"
+        out.append({"name": name, "bytes": size, "at": at})
+    return out
+
+
+def delete_backup(backup_dir: str, name: str) -> None:
+    if not isinstance(name, str) or not BACKUP_NAME.fullmatch(name):
+        raise V2Error(400, "That is not the name of a backup.")
+    try:
+        os.remove(os.path.join(backup_dir, name))
+    except FileNotFoundError:
+        raise V2Error(404, "There is no such backup.") from None
+
+
+def version_tuple(text) -> tuple:
+    found = re.match(r"v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})", str(text or ""))
+    return tuple(int(n) for n in found.groups()) if found else ()
+
+
+def latest_release(platform_name: str) -> dict:
+    """The newest published release on GitHub: {"version", "url"}. Only
+    asked when an admin presses "Check for update"."""
+    url = (f"https://api.github.com/repos/{RELEASE_REPOS[platform_name]}"
+           "/releases/latest")
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "SecretSpace-Server"})
+    with urllib.request.urlopen(request, timeout=15) as answer:
+        data = json.loads(answer.read(1_000_000).decode("utf-8"))
+    tag = str(data.get("tag_name", ""))
+    return {"version": tag[1:] if tag.startswith("v") else tag,
+            "url": str(data.get("html_url", ""))}
+
+
+def read_settings_file(path) -> dict:
+    """KEY=value lines of sync.env (the setup writes it); {} without it."""
+    values = {}
+    if not path:
+        return values
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+# -- the page ------------------------------------------------------------------
+ADMIN_CSS = """\
+:root{--bg:#f5f6f8;--fg:#1c2230;--muted:#5d6678;--card:#fff;--line:#d8dce4;
+--accent:#2d6bd9;--danger:#b83227;--ok:#1d7f48;--warn:#9a6400}
+@media (prefers-color-scheme: dark){:root{--bg:#14171d;--fg:#e5e8ee;
+--muted:#9aa3b3;--card:#1c2028;--line:#2d333f;--accent:#5d8ff0;
+--danger:#e2675c;--ok:#4cc38a;--warn:#e0b050}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;
+padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+header strong{margin-right:8px}
+nav{display:flex;flex-wrap:wrap;gap:4px}
+nav a{color:var(--fg);text-decoration:none;padding:4px 10px;border-radius:6px}
+nav a.on,nav a:hover{background:var(--bg);color:var(--accent)}
+header form{margin-left:auto}
+main{max-width:1120px;margin:0 auto;padding:16px}
+h1{font-size:1.4em;margin:8px 0 16px}
+h2{font-size:1.1em;margin:0 0 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:14px 16px;margin:0 0 16px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);
+vertical-align:top}
+th{color:var(--muted);font-weight:600;white-space:nowrap}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0}
+dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+.flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;
+border:1px solid var(--ok);white-space:pre-wrap;overflow-wrap:anywhere}
+.flash.error{border-color:var(--danger)}
+.muted{color:var(--muted)}.warn{color:var(--warn)}
+.bad{color:var(--danger)}.good{color:var(--ok)}
+code,pre{font-family:ui-monospace,Consolas,monospace;font-size:.92em}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+form{margin:0}
+form.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}
+input,select{font:inherit;color:var(--fg);background:var(--bg);
+border:1px solid var(--line);border-radius:6px;padding:5px 8px;max-width:100%}
+button{font:inherit;cursor:pointer;color:#fff;background:var(--accent);
+border:0;border-radius:6px;padding:5px 12px}
+button.plain{background:transparent;color:var(--accent);
+border:1px solid var(--line)}
+button.danger{background:var(--danger)}
+.login{max-width:380px;margin:40px auto}
+.login label{display:block;margin:10px 0 4px}
+.login input{width:100%}
+.login button{margin-top:14px;width:100%;padding:8px}
+"""
+
+ADMIN_JS = """\
+// SecretSpace Server admin page: asks before a form with data-confirm.
+document.addEventListener("submit", function (event) {
+  var question = event.target.getAttribute("data-confirm");
+  if (question && !window.confirm(question)) {
+    event.preventDefault();
+  }
+});
+"""
+
+ADMIN_NAV = (("status", "Status"), ("accounts", "Accounts"),
+             ("vaults", "Vaults"), ("signup", "Sign-up"),
+             ("admins", "Web admins"), ("log", "Log"),
+             ("network", "Network & HTTPS"), ("backups", "Backups"))
+
+
+def _e(value) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _size(n) -> str:
+    n = float(n or 0)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{int(n)} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def _duration(seconds) -> str:
+    seconds = int(max(0, seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days} d {hours} h"
+    if hours:
+        return f"{hours} h {minutes} min"
+    return f"{minutes} min"
+
+
+class AdminState:
+    """Everything the admin page keeps: its settings, logins and helper."""
+
+    def __init__(self, sync, port: int = DEFAULT_ADMIN_PORT, networks=None,
+                 settings_path=None, helper=None, backup_dir=None,
+                 platform_name=None):
+        self.sync = sync
+        self.port = port
+        self.networks = list(networks) if networks is not None \
+            else parse_admin_networks("")
+        self.settings_path = settings_path
+        self.helper = helper or default_helper(sync.store.root)
+        self.backup_dir = backup_dir or os.path.join(
+            os.path.dirname(os.path.abspath(sync.store.root)), "backups")
+        self.platform = platform_name or ("windows" if os.name == "nt"
+                                          else "linux")
+        self.sessions = AdminSessions()
+        self.limiter = AdminLimiter()
+        self.update = None              # the last "check for update"
+        self.latest_release = latest_release
+
+    @property
+    def accounts(self) -> AccountStore:
+        found = getattr(self.sync, "accounts", None)
+        if found is None:
+            found = AccountStore(self.sync.store.root)
+            self.sync.accounts = found
+        return found
+
+    def setting(self, name: str) -> str:
+        """A sync.env setting, read fresh (the helper may have changed it),
+        else from the environment the server started with."""
+        values = read_settings_file(self.settings_path)
+        found = values.get(ENV_PREFIX + name) or \
+            values.get(LEGACY_ENV_PREFIX + name)
+        return (found or "").strip() if values else env_setting(os.environ, name)
+
+
+class AdminHandler(BaseHTTPRequestHandler):
+    """The admin web page. Every request: the network gate first; every
+    page but the login needs a session; every POST needs the Origin of
+    this page and the session's CSRF token."""
+
+    server_version = "SecretSpace"
+    sys_version = ""
+
+    @property
+    def state(self) -> AdminState:
+        return self.server.admin
+
+    @property
+    def address(self) -> str:
+        return self.client_address[0]
+
+    # -- plumbing -----------------------------------------------------------
+    def log_message(self, fmt, *args):
+        line = "admin %s - %s" % (self.address_string(), fmt % args)
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+        recent = getattr(self.state.sync, "recent_log", None)
+        if recent is not None:
+            recent.append(utc_now() + " " + line)
+
+    def log_request(self, code="-", size="-"):
+        if isinstance(code, HTTPStatus):
+            code = code.value
+        line = re.sub(r"\?\S*", "", self.requestline, count=1)
+        self.log_message('"%s" %s %s', line, str(code), str(size))
+
+    def _respond(self, status: int, body: bytes, content_type: str,
+                 headers=()) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", ADMIN_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _text(self, status: int, text: str) -> None:
+        self._respond(status, text.encode("utf-8"), "text/plain; charset=utf-8")
+
+    def _html(self, status: int, text: str, headers=()) -> None:
+        self._respond(status, text.encode("utf-8"), "text/html; charset=utf-8",
+                      headers)
+
+    def _redirect(self, where: str, headers=()) -> None:
+        self._respond(303, b"", "text/plain; charset=utf-8",
+                      [("Location", where), *headers])
+
+    @staticmethod
+    def _cookie_header(name: str, value: str, end: bool = False) -> tuple:
+        text = f"{name}={value}; HttpOnly; Secure; SameSite=Strict; Path=/"
+        return ("Set-Cookie", text + ("; Max-Age=0" if end else ""))
+
+    def _cookie(self, name: str) -> str:
+        for part in self.headers.get("Cookie", "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == name:
+                return value
+        return ""
+
+    def _gate(self) -> bool:
+        """The network gate: before anything else, even the login page."""
+        if admin_address_allowed(self.address, self.state.networks):
+            return True
+        self._text(403, "Forbidden: the admin page answers only on the "
+                        "networks in its admin_networks setting.")
+        return False
+
+    def _session(self):
+        session = self.state.sessions.get(self._cookie(ADMIN_COOKIE))
+        if session is None or session["address"] != self.address:
+            return None
+        if session["name"] not in self.state.accounts.admin_users.names():
+            self.state.sessions.end_for(session["name"])
+            return None
+        return session
+
+    def _origin_ok(self) -> bool:
+        """A POST must come from this page: its Origin is this host."""
+        origin = self.headers.get("Origin", "")
+        host = self.headers.get("Host", "")
+        if not origin or not host or len(host) > 300:
+            return False
+        return hmac.compare_digest(origin.encode("utf-8", "replace"),
+                                   ("https://" + host).encode("utf-8", "replace"))
+
+    def _form(self):
+        """The POST's form fields ({name: value}), or None."""
+        kind = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return None
+        if kind != "application/x-www-form-urlencoded" or \
+                not 0 <= length <= ADMIN_FORM_MAX:
+            return None
+        try:
+            text = self.rfile.read(length).decode("utf-8")
+            fields = urllib.parse.parse_qs(text, keep_blank_values=True,
+                                           max_num_fields=50)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return {key: values[0] for key, values in fields.items()}
+
+    def _audit(self, session, event: str, **details) -> None:
+        self.state.accounts.audit(None, event, session["name"], self.address,
+                                  **details)
+
+    # -- the shell of every page --------------------------------------------
+    def _page(self, title: str, body: str, session=None, active: str = "",
+              status: int = 200, headers=()) -> None:
+        top = ""
+        if session is not None:
+            links = "".join(
+                f'<a href="/admin/{key}"{" class=on" if key == active else ""}>'
+                f"{_e(label)}</a>" for key, label in ADMIN_NAV)
+            top = (f"<nav>{links}</nav>"
+                   f'<form method="post" action="/admin/logout">'
+                   f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
+                   f'<button class="plain">Log out {_e(session["name"])}</button>'
+                   "</form>")
+        flash = ""
+        if session is not None:
+            for kind, text in session["flash"]:
+                flash += (f'<div class="flash{" error" if kind == "error" else ""}"'
+                          f' role="status">{_e(text)}</div>')
+            session["flash"] = []
+        self._html(status, (
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, "
+            "initial-scale=1\">"
+            f"<title>{_e(title)} - SecretSpace Server admin</title>"
+            "<link rel=\"stylesheet\" href=\"/admin/style.css\">"
+            "<script src=\"/admin/app.js\" defer></script></head><body>"
+            f"<header><strong>SecretSpace Server</strong>{top}</header>"
+            f"<main><h1>{_e(title)}</h1>{flash}{body}</main></body></html>"),
+            headers)
+
+    def _post_form(self, session, action: str, inner: str, button: str,
+                   confirm: str = "", danger: bool = False,
+                   klass: str = "row") -> str:
+        ask = f' data-confirm="{_e(confirm)}"' if confirm else ""
+        return (f'<form class="{klass}" method="post" action="{_e(action)}"{ask}>'
+                f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
+                f'{inner}<button{" class=danger" if danger else ""}>'
+                f"{_e(button)}</button></form>")
+
+    @staticmethod
+    def _password_field(label="Your admin password") -> str:
+        return (f'<input type="password" name="password" required '
+                f'autocomplete="current-password" placeholder="{_e(label)}" '
+                f'aria-label="{_e(label)}">')
+
+    @staticmethod
+    def _hidden(name: str, value) -> str:
+        return f'<input type="hidden" name="{_e(name)}" value="{_e(value)}">'
+
+    def _done(self, session, message: str, where: str, error: bool = False):
+        session["flash"].append(("error" if error else "ok", message))
+        return self._redirect(where)
+
+    def _reask(self, session, password) -> str:
+        """The admin's password, asked again before a root action or a
+        change of who is admin. "" when it is right, else why not."""
+        name = session["name"]
+        wait = self.state.limiter.wait(self.address, name)
+        if wait:
+            return (f"Too many wrong passwords: wait {wait} s, then try "
+                    "again. Nothing was done.")
+        if self.state.accounts.admin_users.verify(name, password):
+            self.state.limiter.cleared(self.address, name)
+            return ""
+        self.state.limiter.failed(self.address, name)
+        self._audit(session, "admin_reask_failed")
+        return "That is not your admin password. Nothing was done."
+
+    # -- methods ------------------------------------------------------------
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        if not self._gate():
+            return None
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/admin/style.css":
+            return self._respond(200, ADMIN_CSS.encode("utf-8"),
+                                 "text/css; charset=utf-8")
+        if path == "/admin/app.js":
+            return self._respond(200, ADMIN_JS.encode("utf-8"),
+                                 "text/javascript; charset=utf-8")
+        if path == "/admin/login":
+            return self._login_page()
+        pages = {"/admin/status": self._status, "/admin/accounts": self._accounts,
+                 "/admin/vaults": self._vaults, "/admin/signup": self._signup,
+                 "/admin/admins": self._admins, "/admin/log": self._log,
+                 "/admin/log.csv": self._log_csv, "/admin/network": self._network,
+                 "/admin/backups": self._backups}
+        if path not in pages and path not in ("/", "/admin", "/admin/"):
+            return self._text(404, "There is no such page.")
+        session = self._session()
+        if session is None:
+            return self._redirect("/admin/login")
+        if path in ("/", "/admin", "/admin/"):
+            return self._redirect("/admin/status")
+        return pages[path](session)
+
+    def do_POST(self):
+        if not self._gate():
+            return None
+        if not self._origin_ok():
+            return self._text(403, "Refused: this request did not come from "
+                                   "the admin page (Origin).")
+        form = self._form()
+        if form is None:
+            return self._text(400, "That is not a form of the admin page.")
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/admin/login":
+            return self._login(form)
+        session = self._session()
+        if session is None:
+            return self._text(403, "Log in first.")
+        if not hmac.compare_digest(str(form.get("csrf", "")).encode("utf-8"),
+                                   session["csrf"].encode("utf-8")):
+            return self._text(403, "Refused: the form's security token does "
+                                   "not match. Reload the page and try again.")
+        actions = {
+            "/admin/logout": self._post_logout,
+            "/admin/status/check-update": self._post_check_update,
+            "/admin/helper": self._post_helper,
+            "/admin/accounts/disable": self._post_account,
+            "/admin/accounts/enable": self._post_account,
+            "/admin/accounts/delete": self._post_account,
+            "/admin/vaults/remove-member": self._post_remove_member,
+            "/admin/vaults/delete": self._post_delete_vault,
+            "/admin/signup/new": self._post_signup,
+            "/admin/signup/close": self._post_signup,
+            "/admin/signup/token": self._post_show_token,
+            "/admin/admins/set": self._post_set_admin,
+            "/admin/admins/remove": self._post_remove_admin,
+            "/admin/backups/make": self._post_make_backup,
+            "/admin/backups/delete": self._post_delete_backup,
+        }
+        action = actions.get(path)
+        if action is None:
+            return self._text(404, "There is no such action.")
+        try:
+            return action(session, form, path)
+        except V2Error as e:
+            section = path.split("/")[2]
+            return self._done(session, str(e), "/admin/" + (
+                section if section in dict(ADMIN_NAV) else "status"), True)
+
+    # -- logging in and out ----------------------------------------------------
+    def _login_page(self, error: str = "", status: int = 200) -> None:
+        token = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
+        if self.state.accounts.admin_users.names():
+            note = ""
+        else:
+            note = ("<p class=warn>No web admin has a password yet. On the "
+                    "server: <code>" + _e(admin_password_command("NAME")) +
+                    "</code></p>")
+        problem = f'<div class="flash error">{_e(error)}</div>' if error else ""
+        self._page("Log in", (
+            f'<div class="card login">{problem}{note}'
+            '<form method="post" action="/admin/login">'
+            f'{self._hidden("csrf", token)}'
+            '<label for="name">Admin name</label>'
+            '<input id="name" name="name" required autocomplete="username" '
+            'autofocus>'
+            '<label for="password">Password</label>'
+            '<input id="password" name="password" type="password" required '
+            'autocomplete="current-password">'
+            "<button>Log in</button></form>"
+            "<p class=muted>Sessions end after 30 minutes without a click, "
+            "and after 8 hours.</p></div>"), status=status,
+            headers=[self._cookie_header(ADMIN_LOGIN_COOKIE, token)])
+
+    def _login(self, form):
+        expected = self._cookie(ADMIN_LOGIN_COOKIE)
+        if not expected or not hmac.compare_digest(
+                str(form.get("csrf", "")).encode("utf-8"),
+                expected.encode("utf-8")):
+            return self._text(403, "Refused: the login form's security token "
+                                   "does not match. Reload the page.")
+        name = str(form.get("name", "")).strip()
+        shown = name if VALID_ADMIN.fullmatch(name) else "?"
+        wait = self.state.limiter.wait(self.address, name)
+        if wait:
+            self.state.accounts.audit(None, "admin_login_paused", shown,
+                                      self.address)
+            return self._login_page(f"Too many failed logins: wait {wait} s, "
+                                    "then try again.", 429)
+        if not self.state.accounts.admin_users.verify(name, form.get("password", "")):
+            self.state.limiter.failed(self.address, name)
+            self.state.accounts.audit(None, "admin_login_failed", shown,
+                                      self.address)
+            return self._login_page("Wrong name or password.", 401)
+        self.state.limiter.cleared(self.address, name)
+        token = self.state.sessions.create(name, self.address)
+        self.state.accounts.audit(None, "admin_login", name, self.address)
+        return self._redirect("/admin/status", [
+            self._cookie_header(ADMIN_COOKIE, token),
+            self._cookie_header(ADMIN_LOGIN_COOKIE, "", end=True)])
+
+    def _post_logout(self, session, form, path):
+        self._audit(session, "admin_logout")
+        self.state.sessions.end(self._cookie(ADMIN_COOKIE))
+        return self._redirect("/admin/login",
+                              [self._cookie_header(ADMIN_COOKIE, "", end=True)])
+
+    # -- Status -----------------------------------------------------------------
+    def _status(self, session):
+        state, accounts, sync = self.state, self.state.accounts, self.state.sync
+        try:
+            usage = shutil.disk_usage(accounts.root if os.path.isdir(accounts.root)
+                                      else sync.store.root)
+            disk = f"{_size(usage.free)} free of {_size(usage.total)}"
+        except OSError:
+            disk = "not known"
+        cert = getattr(sync, "tls_cert", None)
+        if cert:
+            facts = certificate_facts(cert)
+            https = (f"on; expires {_e(facts.get('expires', '?'))}<br>"
+                     f"SHA-256 <code>{_e(facts.get('sha256', '?'))}</code>")
+        else:
+            https = "off"
+        started = getattr(sync, "started", None)
+        running = _e(getattr(sync, "started_at", "") or "?")
+        if started:
+            running += f" ({_duration(time.time() - started)})"
+        update = state.update
+        if update is None:
+            latest = "<span class=muted>not checked</span>"
+        elif update.get("error"):
+            latest = f"<span class=bad>could not check: {_e(update['error'])}</span>"
+        elif update.get("newer"):
+            latest = (f"<span class=warn>{_e(update['version'])} is out</span> "
+                      f"(checked {_e(update['at'])})")
+        else:
+            latest = (f"<span class=good>up to date</span> (newest "
+                      f"{_e(update['version'])}, checked {_e(update['at'])})")
+        rows = [
+            ("Version", _e(SERVER_VERSION or "?")),
+            ("Running since", running),
+            ("Platform", _e(f"{platform.platform(terse=True)} · Python "
+                            f"{platform.python_version()}")),
+            ("Disk", _e(disk)),
+            ("Store", _e(f"{_size(accounts.store_bytes())} in "
+                         f"{os.path.dirname(accounts.root)}")),
+            ("Accounts", _e(len(accounts.usernames()))),
+            ("Vaults", _e(accounts.vault_count())),
+            ("HTTPS", https),
+            ("Ports", _e(f"sync {sync.server_address[1]}, admin page "
+                         f"{state.port}")),
+            ("Oldest apps served", _e(", ".join(
+                f"{k} {v}" for k, v in sorted(MIN_CLIENT.items())))),
+            ("Update", latest)]
+        body = '<div class="card"><dl>' + "".join(
+            f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows) + \
+            "</dl></div>"
+        body += '<div class="card"><h2>Update and restart</h2>'
+        body += self._post_form(session, "/admin/status/check-update", "",
+                                "Check for update")
+        body += self._post_form(
+            session, "/admin/helper",
+            self._hidden("action", "update") + self._password_field(),
+            "Update the server",
+            confirm="Update SecretSpace Server now? It restarts, and every "
+                    "device reconnects by itself.")
+        body += self._post_form(
+            session, "/admin/helper",
+            self._hidden("action", "restart") + self._password_field(),
+            "Restart the server", confirm="Restart the server now?")
+        body += ("<p class=muted>The update and the restart run as root "
+                 "through the admin helper; the page asks for your password "
+                 "again for each.</p></div>")
+        return self._page("Status", body, session, "status")
+
+    def _post_check_update(self, session, form, path):
+        state = self.state
+        self._audit(session, "admin_update_check")
+        try:
+            found = state.latest_release(state.platform)
+            state.update = {"version": found["version"], "at": utc_now(),
+                            "newer": version_tuple(found["version"]) >
+                            version_tuple(SERVER_VERSION)}
+        except Exception as e:      # the network, GitHub, its answer
+            state.update = {"error": str(e)[:200] or type(e).__name__,
+                            "at": utc_now()}
+        return self._redirect("/admin/status")
+
+    def _post_helper(self, session, form, path):
+        action = str(form.get("action", ""))
+        args = [str(form[key]).strip() for key in ("arg1", "arg2")
+                if str(form.get(key, "")).strip()]
+        back = "/admin/status" if action in ("update", "restart") \
+            else "/admin/network"
+        try:
+            args = check_helper_request(action, args)
+        except ValueError as e:
+            return self._done(session, f"{e} Nothing was done.", back, True)
+        problem = self._reask(session, form.get("password", ""))
+        if problem:
+            return self._done(session, problem, back, True)
+        try:
+            reply = self.state.helper.call({"action": action, "args": args,
+                                            "admin": session["name"],
+                                            "address": self.address})
+        except HelperError as e:
+            self._audit(session, "admin_helper", action=action, args=args,
+                        ok=False)
+            return self._done(session, str(e), back, True)
+        ok = reply.get("ok") is True
+        self._audit(session, "admin_helper", action=action, args=args, ok=ok)
+        message = str(reply.get("message", "") or "")[:4000]
+        return self._done(session, message or ("Done." if ok else
+                                               "The helper refused."),
+                          back, not ok)
+
+    # -- Accounts ------------------------------------------------------------------
+    def _accounts(self, session):
+        rows = ""
+        for a in self.state.accounts.admin_accounts():
+            name = a["username"]
+            toggle = self._post_form(
+                session, "/admin/accounts/" + ("enable" if a["disabled"]
+                                               else "disable"),
+                self._hidden("name", name),
+                "Enable" if a["disabled"] else "Disable",
+                confirm="" if a["disabled"] else
+                f"Disable {name}? Its devices are logged out at once.")
+            delete = self._post_form(
+                session, "/admin/accounts/delete",
+                self._hidden("name", name) +
+                f'<input name="confirm" required placeholder="type {_e(name)}" '
+                f'aria-label="Type {_e(name)} to delete it" size="12">',
+                "Delete", danger=True,
+                confirm=f"Delete the account {name}, its personal vault and "
+                        "its place in every shared vault?")
+            rows += (f"<tr><td>{_e(name)}</td><td>{_e(a['created_at'])}</td>"
+                     f"<td>{_e(a['last_login'] or '-')}</td>"
+                     f"<td>{_e(a['vaults'])}</td><td>{_e(_size(a['bytes']))}</td>"
+                     f"<td>{'<span class=bad>yes</span>' if a['disabled'] else 'no'}</td>"
+                     f"<td>{'yes' if a['pq_keys'] else '<span class=warn>no</span>'}</td>"
+                     f"<td>{toggle}{delete}</td></tr>")
+        body = ('<div class="card scroll"><table><tr><th>Account</th>'
+                "<th>Created</th><th>Last login</th><th>Vaults</th>"
+                "<th>Stored</th><th>Disabled</th><th>Post-quantum keys</th>"
+                f"<th>Actions</th></tr>{rows or '<tr><td colspan=8 class=muted>No accounts yet.</td></tr>'}"
+                "</table></div><p class=muted>Deleting an account moves its "
+                "personal vault, and every vault only it was in, to "
+                "_v2/deleted on the server. It is refused while the account "
+                "is the only owner of a vault that others are in.</p>")
+        return self._page("Accounts", body, session, "accounts")
+
+    def _post_account(self, session, form, path):
+        what = path.rsplit("/", 1)[1]
+        name = str(form.get("name", ""))
+        accounts = self.state.accounts
+        if not valid_username(name) or accounts.account(name) is None:
+            return self._done(session, "There is no such account.",
+                              "/admin/accounts", True)
+        if what == "delete":
+            if form.get("confirm", "") != name:
+                return self._done(session, f"Type {name} to delete it. "
+                                           "Nothing was deleted.",
+                                  "/admin/accounts", True)
+            done = accounts.delete_account(name)
+            self._audit(session, "admin_delete", account=name)
+            return self._done(session, (
+                f"Deleted {name}: {done['vaults_deleted']} vault(s) moved to "
+                f"_v2/deleted, taken out of {done['vaults_left']} shared "
+                "vault(s)."), "/admin/accounts")
+        accounts.set_disabled(name, what == "disable")
+        self._audit(session, "admin_" + what, account=name)
+        return self._done(session, f"{name} is {what}d" + (
+            "; its devices were logged out." if what == "disable" else "."),
+            "/admin/accounts")
+
+    # -- Vaults --------------------------------------------------------------------
+    def _vaults(self, session):
+        rows = ""
+        for v in self.state.accounts.admin_vaults():
+            members = "<br>".join(
+                f"{_e(m['username'])} <span class=muted>{_e(m['role'])}"
+                f"{' · classic key' if m['wrap'] == 'classic' else ''}</span>"
+                for m in v["members"]) or "<span class=muted>none</span>"
+            actions = "<span class=muted>goes with its account</span>"
+            if v["kind"] != "personal":
+                options = "".join(f'<option value="{_e(m["username"])}">'
+                                  f'{_e(m["username"])}</option>'
+                                  for m in v["members"])
+                actions = self._post_form(
+                    session, "/admin/vaults/remove-member",
+                    self._hidden("vault", v["id"]) +
+                    f'<select name="member" aria-label="Member">{options}</select>',
+                    "Remove member",
+                    confirm="Take this member out of the vault? Its key is "
+                            "not changed: an owner should give the vault a "
+                            "new key from a device afterwards.")
+                actions += self._post_form(
+                    session, "/admin/vaults/delete",
+                    self._hidden("vault", v["id"]) +
+                    f'<input name="confirm" required size="9" placeholder="type '
+                    f'{_e(v["id"][:8])}" aria-label="Type {_e(v["id"][:8])} '
+                    'to delete the vault">', "Delete vault", danger=True,
+                    confirm="Delete this vault for every member? It is kept "
+                            "in _v2/deleted on the server.")
+            rows += (f"<tr><td><code title=\"{_e(v['id'])}\">{_e(v['id'][:8])}"
+                     f"</code><br><span class=muted>{_e(v['kind'])}</span></td>"
+                     f"<td>{_e(', '.join(v['owners']) or '-')}</td>"
+                     f"<td>{members}</td><td>{_e(v['key_generation'])}</td>"
+                     f"<td>{_e(v['post_quantum'])}</td><td>{_e(_size(v['bytes']))}</td>"
+                     f"<td>{_e(v['updated_at'] or '-')}<br><span class=muted>"
+                     f"revision {_e(v['revision'])}</span></td><td>{actions}</td></tr>")
+        body = ('<p class=muted>A vault\'s name is encrypted on the devices, so '
+                "the server cannot show it: vaults are listed by their id.</p>"
+                '<div class="card scroll"><table><tr><th>Vault</th><th>Owners'
+                "</th><th>Members</th><th>Key generation</th><th>All "
+                "post-quantum</th><th>Size</th><th>Last change</th>"
+                f"<th>Actions</th></tr>{rows or '<tr><td colspan=8 class=muted>No vaults yet.</td></tr>'}"
+                "</table></div>")
+        return self._page("Vaults", body, session, "vaults")
+
+    def _post_remove_member(self, session, form, path):
+        vault_id = str(form.get("vault", ""))
+        member = str(form.get("member", ""))
+        self.state.accounts.admin_remove_member(vault_id, member)
+        self.state.accounts.audit(vault_id, "member_removed_by_admin",
+                                  session["name"], self.address, member=member)
+        self._audit(session, "admin_member_removed", vault=vault_id,
+                    member=member)
+        return self._done(session, f"{member} is no longer in vault "
+                                   f"{vault_id[:8]}. Give the vault a new key "
+                                   "from an owner's device.", "/admin/vaults")
+
+    def _post_delete_vault(self, session, form, path):
+        vault_id = str(form.get("vault", ""))
+        if not VAULT_ID.match(vault_id) or form.get("confirm", "") != vault_id[:8]:
+            return self._done(session, "Type the vault's short id to delete "
+                                       "it. Nothing was deleted.",
+                              "/admin/vaults", True)
+        accounts = self.state.accounts
+        if not os.path.isdir(os.path.join(accounts.vaults.root, vault_id)):
+            return self._done(session, "There is no such vault.",
+                              "/admin/vaults", True)
+        members = accounts._read_json(accounts._members_path(vault_id)) or {}
+        if members.get("kind", "personal") == "personal":
+            return self._done(session, "A personal vault goes with its "
+                                       "account: delete the account instead.",
+                              "/admin/vaults", True)
+        # Logged in the vault first: the line then leaves with its folder.
+        accounts.audit(vault_id, "vault_deleted_by_admin", session["name"],
+                       self.address)
+        accounts.admin_delete_vault(vault_id)
+        self._audit(session, "admin_vault_deleted", vault=vault_id)
+        return self._done(session, f"Deleted vault {vault_id[:8]} (kept in "
+                                   "_v2/deleted).", "/admin/vaults")
+
+    # -- Sign-up ------------------------------------------------------------------
+    def _signup(self, session):
+        signup = self.state.accounts.signup()
+        if signup is None:
+            state = ("<p><span class=good>Open</span>: the server's token is "
+                     "the sign-up code (as before an admin sets one).</p>")
+        elif signup["open"]:
+            state = ("<p><span class=good>Open</span> with this code:</p>"
+                     f"<p><code>{_e(signup['code'])}</code></p>")
+        else:
+            state = "<p><span class=bad>Closed</span>: nobody can make an account.</p>"
+        body = f'<div class="card"><h2>Sign-up</h2>{state}'
+        body += self._post_form(session, "/admin/signup/new", "", "New code",
+                                confirm="Make a new sign-up code? The old "
+                                        "one (or the token) stops working "
+                                        "for sign-up.")
+        body += self._post_form(session, "/admin/signup/close", "",
+                                "Close sign-up", danger=True,
+                                confirm="Close sign-up?")
+        body += ("</div><div class=\"card\"><h2>The server's token</h2><p "
+                 "class=muted>The 2.x vault sync uses it, and it is the "
+                 "sign-up code until a code is set here.</p>")
+        body += self._post_form(session, "/admin/signup/token",
+                                self._password_field(), "Show the token")
+        body += "</div>"
+        return self._page("Sign-up", body, session, "signup")
+
+    def _post_signup(self, session, form, path):
+        accounts = self.state.accounts
+        if path.endswith("/new"):
+            accounts.new_signup_code()
+            self._audit(session, "admin_signup_new")
+            return self._done(session, "Made a new sign-up code.",
+                              "/admin/signup")
+        accounts.close_signup()
+        self._audit(session, "admin_signup_off")
+        return self._done(session, "Sign-up is closed.", "/admin/signup")
+
+    def _post_show_token(self, session, form, path):
+        problem = self._reask(session, form.get("password", ""))
+        if problem:
+            return self._done(session, problem, "/admin/signup", True)
+        self._audit(session, "admin_token_shown")
+        return self._done(session, "The server's token: " +
+                          str(self.state.sync.token), "/admin/signup")
+
+    # -- Web admins -----------------------------------------------------------------
+    def _admins(self, session):
+        users = self.state.accounts.admin_users
+        records = users.records()
+        logins = self.state.accounts._last_logins("admin_login")
+        rows = ""
+        for name in users.names():
+            remove = "<span class=muted>you</span>" if name == session["name"] \
+                else self._post_form(
+                    session, "/admin/admins/remove",
+                    self._hidden("name", name) + self._password_field(),
+                    "Remove", danger=True,
+                    confirm=f"Remove the web admin {name}?")
+            rows += (f"<tr><td>{_e(name)}</td><td>{_e(logins.get(name) or '-')}"
+                     f"</td><td>{_e(records[name]['changed_at'] or '-')}</td>"
+                     f"<td>{remove}</td></tr>")
+        body = ('<div class="card scroll"><table><tr><th>Admin</th><th>Last '
+                f"login</th><th>Password set</th><th></th></tr>{rows}</table>"
+                '</div><div class="card"><h2>Add an admin, or change a '
+                "password</h2>")
+        body += self._post_form(
+            session, "/admin/admins/set",
+            '<input name="name" required placeholder="Admin name" '
+            'aria-label="Admin name" autocomplete="off">'
+            '<input type="password" name="new" required autocomplete="new-password" '
+            f'placeholder="New password ({ADMIN_PASSWORD_MIN}+ characters)" '
+            'aria-label="New password">'
+            '<input type="password" name="again" required autocomplete="new-password" '
+            'placeholder="New password again" aria-label="New password again">'
+            + self._password_field(), "Save")
+        body += ("<p class=muted>An existing name gets the new password, and is "
+                 "logged out everywhere else. Web admins are not SecretSpace "
+                 "accounts. On the server: <code>" +
+                 _e(admin_password_command("NAME")) + "</code></p></div>")
+        return self._page("Web admins", body, session, "admins")
+
+    def _post_set_admin(self, session, form, path):
+        name = str(form.get("name", "")).strip()
+        problem = admin_password_problem(form.get("new", ""), form.get("again", ""))
+        if problem:
+            return self._done(session, problem + " Nothing changed.",
+                              "/admin/admins", True)
+        problem = self._reask(session, form.get("password", ""))
+        if problem:
+            return self._done(session, problem, "/admin/admins", True)
+        try:
+            added = self.state.accounts.admin_users.set_password(name, form["new"])
+        except ValueError as e:
+            return self._done(session, f"{e} Nothing changed.", "/admin/admins",
+                              True)
+        self.state.sessions.end_for(name, keep=session)
+        self._audit(session, "admin_web_admin_added" if added
+                    else "admin_web_password_changed", admin=name)
+        return self._done(session, f"Added the web admin {name}." if added else
+                          f"Changed the password of {name}.", "/admin/admins")
+
+    def _post_remove_admin(self, session, form, path):
+        name = str(form.get("name", ""))
+        users = self.state.accounts.admin_users
+        if name == session["name"]:
+            return self._done(session, "You cannot remove yourself here: "
+                                       "another admin can, or the setup on "
+                                       "the server.", "/admin/admins", True)
+        if name not in users.names():
+            return self._done(session, "There is no such web admin.",
+                              "/admin/admins", True)
+        if len(users.names()) <= 1:
+            return self._done(session, "The last web admin stays.",
+                              "/admin/admins", True)
+        problem = self._reask(session, form.get("password", ""))
+        if problem:
+            return self._done(session, problem, "/admin/admins", True)
+        users.remove(name)
+        self.state.sessions.end_for(name)
+        self._audit(session, "admin_web_admin_removed", admin=name)
+        return self._done(session, f"Removed the web admin {name}.",
+                          "/admin/admins")
+
+    # -- Log ------------------------------------------------------------------------
+    LOG_KINDS = {"all": "Everything", "logins": "Logins",
+                 "failed": "Failed logins", "admin": "Admin actions"}
+
+    def _log_lines(self):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        kind = (query.get("kind") or ["all"])[0]
+        kind = kind if kind in self.LOG_KINDS else "all"
+        text = (query.get("q") or [""])[0].strip()[:100]
+        lines = []
+        for line in self.state.accounts.login_log(ADMIN_LOG_LINES):
+            event = str(line.get("event", ""))
+            if kind == "logins" and event not in ("login", "admin_login"):
+                continue
+            if kind == "failed" and not event.endswith(("_failed", "_paused")):
+                continue
+            if kind == "admin" and not event.startswith("admin_"):
+                continue
+            if text and text.lower() not in json.dumps(line).lower():
+                continue
+            lines.append(line)
+        return kind, text, lines
+
+    def _log(self, session):
+        kind, text, lines = self._log_lines()
+        options = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>'
+                          f"{_e(v)}</option>" for k, v in self.LOG_KINDS.items())
+        query = urllib.parse.urlencode({"kind": kind, "q": text})
+        rows = ""
+        for line in lines[:500]:
+            rest = {k: v for k, v in line.items()
+                    if k not in ("at", "event", "by", "address")}
+            rows += (f"<tr><td>{_e(line.get('at', ''))}</td>"
+                     f"<td>{_e(line.get('event', ''))}</td>"
+                     f"<td>{_e(line.get('by', ''))}</td>"
+                     f"<td>{_e(line.get('address', ''))}</td>"
+                     f"<td>{_e(json.dumps(rest, sort_keys=True) if rest else '')}"
+                     "</td></tr>")
+        access = list(getattr(self.state.sync, "recent_log", []))[::-1][:200]
+        body = ('<form class="row" method="get" action="/admin/log">'
+                f'<select name="kind" aria-label="Show">{options}</select>'
+                f'<input name="q" value="{_e(text)}" placeholder="Filter" '
+                'aria-label="Filter"><button>Filter</button>'
+                f'<a href="/admin/log.csv?{_e(query)}">Download as CSV</a></form>'
+                '<div class="card scroll"><table><tr><th>When</th><th>Event'
+                "</th><th>By</th><th>Address</th><th>Details</th></tr>"
+                f"{rows or '<tr><td colspan=5 class=muted>Nothing.</td></tr>'}"
+                '</table></div><div class="card"><h2>Recent requests</h2>'
+                f"<pre>{_e(chr(10).join(access)) or 'None yet.'}</pre></div>")
+        return self._page("Log", body, session, "log")
+
+    def _log_csv(self, session):
+        _, _, lines = self._log_lines()
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["at", "event", "by", "address", "details"])
+
+        def cell(value):
+            # A spreadsheet must not run what a name or a detail says.
+            text = str(value)
+            return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") \
+                else text
+        for line in lines:
+            rest = {k: v for k, v in line.items()
+                    if k not in ("at", "event", "by", "address")}
+            writer.writerow([cell(line.get("at", "")), cell(line.get("event", "")),
+                             cell(line.get("by", "")), cell(line.get("address", "")),
+                             cell(json.dumps(rest, sort_keys=True) if rest else "")])
+        self._audit(session, "admin_log_downloaded")
+        return self._respond(200, out.getvalue().encode("utf-8"),
+                             "text/csv; charset=utf-8",
+                             [("Content-Disposition", "attachment; "
+                               'filename="secretspace-server-log.csv"')])
+
+    # -- Network & HTTPS --------------------------------------------------------------
+    def _helper_form(self, session, action, inner, button, confirm="",
+                     danger=False):
+        return self._post_form(session, "/admin/helper",
+                               self._hidden("action", action) + inner +
+                               self._password_field(), button, confirm, danger)
+
+    def _network(self, session):
+        state, sync = self.state, self.state.sync
+        allow = [a for a in state.setting("ALLOW_FROM").split(",") if a.strip()]
+        body = '<div class="card"><h2>Ports</h2><dl>'
+        body += (f"<dt>Sync port</dt><dd>{_e(sync.server_address[1])}</dd>"
+                 f"<dt>Admin page port</dt><dd>{_e(state.port)}</dd>"
+                 "<dt>Admin page answers on</dt><dd>" +
+                 _e(", ".join(str(n) for n in state.networks)) +
+                 " <span class=muted>(admin_networks; change it on the server "
+                 "with secretspace-setup admin networks)</span></dd></dl>")
+        body += self._helper_form(
+            session, "set-port", self._hidden("arg1", "sync") +
+            '<input name="arg2" required inputmode="numeric" size="7" '
+            'placeholder="1024-65535" aria-label="New sync port">',
+            "Change the sync port",
+            confirm="Change the sync port? Every device must then use the new "
+                    "address in Settings -> Sync.")
+        body += self._helper_form(
+            session, "set-port", self._hidden("arg1", "admin") +
+            '<input name="arg2" required inputmode="numeric" size="7" '
+            'placeholder="443, 0 = off" aria-label="New admin page port">',
+            "Change the admin page port",
+            confirm="Change the admin page's port? This page then moves "
+                    "there (0 turns it off).")
+        body += '</div><div class="card"><h2>Firewall: also let in</h2>'
+        if allow:
+            for source in allow:
+                body += self._helper_form(
+                    session, "firewall-remove",
+                    f"<code>{_e(source.strip())}</code>" +
+                    self._hidden("arg1", source.strip()), "Remove",
+                    danger=True, confirm=f"Stop letting {source.strip()} in?")
+        else:
+            body += ("<p class=muted>Only the networks the server is on (no "
+                     "extra addresses).</p>")
+        body += self._helper_form(
+            session, "firewall-allow",
+            '<input name="arg1" required size="18" placeholder="192.168.0.1 or '
+            '10.20.0.0/24" aria-label="Address or network to let in">',
+            "Let in")
+        cert = getattr(sync, "tls_cert", None)
+        facts = certificate_facts(cert) if cert else {}
+        body += '</div><div class="card"><h2>HTTPS certificate</h2>'
+        if cert:
+            body += (f"<dl><dt>File</dt><dd><code>{_e(cert)}</code></dd>"
+                     f"<dt>Expires</dt><dd>{_e(facts.get('expires', '?'))}</dd>"
+                     f"<dt>SHA-256</dt><dd><code>{_e(facts.get('sha256', '?'))}"
+                     "</code></dd></dl>")
+        else:
+            body += "<p class=bad>HTTPS is off.</p>"
+        body += ("<p class=warn>A new certificate replaces this one: every "
+                 "device must then be given the new certificate file (Settings "
+                 "-> Sync), or it stops syncing. This page also shows a new "
+                 "certificate warning.</p>")
+        body += self._helper_form(
+            session, "tls-new",
+            '<input name="arg1" size="18" placeholder="also for (optional)" '
+            'aria-label="Also for this address or host name">',
+            "Make a new certificate", danger=True,
+            confirm="Make a new certificate? Every device then needs the new "
+                    "certificate file.")
+        body += "</div>"
+        return self._page("Network & HTTPS", body, session, "network")
+
+    # -- Backups ----------------------------------------------------------------------
+    def _backups(self, session):
+        state = self.state
+        rows = ""
+        for b in list_backups(state.backup_dir):
+            rows += (f"<tr><td><code>{_e(b['name'])}</code></td><td>{_e(b['at'])}"
+                     f"</td><td>{_e(_size(b['bytes']))}</td><td>" +
+                     self._post_form(session, "/admin/backups/delete",
+                                     self._hidden("name", b["name"]), "Delete",
+                                     danger=True,
+                                     confirm=f"Delete {b['name']}?") +
+                     "</td></tr>")
+        body = (f'<p class=muted>In <code>{_e(state.backup_dir)}</code> on the '
+                "server, readable by the server's own account only. A backup "
+                "holds the vaults as the server has them, encrypted.</p>"
+                '<div class="card">' +
+                self._post_form(session, "/admin/backups/make", "",
+                                "Make a backup now") +
+                '</div><div class="card scroll"><table><tr><th>Backup</th>'
+                "<th>Made</th><th>Size</th><th></th></tr>"
+                f"{rows or '<tr><td colspan=4 class=muted>No backups yet.</td></tr>'}"
+                "</table></div>")
+        return self._page("Backups", body, session, "backups")
+
+    def _post_make_backup(self, session, form, path):
+        try:
+            name = make_backup(self.state.sync.store.root, self.state.backup_dir)
+        except OSError as e:
+            return self._done(session, f"The backup could not be made: {e}",
+                              "/admin/backups", True)
+        self._audit(session, "admin_backup_made", backup=name)
+        return self._done(session, f"Made {name}.", "/admin/backups")
+
+    def _post_delete_backup(self, session, form, path):
+        name = str(form.get("name", ""))
+        delete_backup(self.state.backup_dir, name)
+        self._audit(session, "admin_backup_deleted", backup=name)
+        return self._done(session, f"Deleted {name}.", "/admin/backups")
+
+
+def admin_password_command(name: str) -> str:
+    """What sets a web admin's password, typed on this server."""
+    if os.name == "nt":
+        return (f'"C:\\Program Files\\SecretSpace Server\\'
+                f'SecretSpace-Server-Setup.exe" admin password {name}')
+    return f"sudo secretspace-setup admin password {name}"
+
+
+def make_admin_server(sync, host: str, state: AdminState) -> "SyncServer":
+    """The admin page's listener beside ``sync``, with its certificate."""
+    httpd = SyncServer((host, state.port), AdminHandler)
+    httpd.admin = state
+    httpd.ssl_context = sync.ssl_context
+    httpd.tls_cert = getattr(sync, "tls_cert", None)
+    return httpd
+
+
+def resolve_admin(args, environ=None):
+    """(port, networks) of the admin page: a flag wins, then
+    $SECRETSPACE_ADMIN_PORT / $SECRETSPACE_ADMIN_NETWORKS, then 443 and the
+    private ranges. A bad value turns the page off with a note, never the
+    sync server."""
+    environ = os.environ if environ is None else environ
+    text = args.admin_port if getattr(args, "admin_port", None) is not None \
+        else env_setting(environ, "ADMIN_PORT")
+    try:
+        port = int(text) if str(text).strip() != "" else DEFAULT_ADMIN_PORT
+    except ValueError:
+        port = -1
+    if not 0 <= port <= 65535:
+        print(f"The admin port {text!r} is not a port number: the admin page "
+              "is off.")
+        return 0, []
+    nets = args.admin_networks if getattr(args, "admin_networks", None) \
+        is not None else env_setting(environ, "ADMIN_NETWORKS")
+    try:
+        networks = parse_admin_networks(nets)
+    except ValueError as e:
+        print(f"{e} The admin page is off.")
+        return 0, []
+    return port, networks
+
+
+def start_admin(httpd, args) -> None:
+    """Start the admin page beside the sync server, when it can be: HTTPS
+    on, a port, not the sync port. Never stops the sync server."""
+    port, networks = resolve_admin(args)
+    httpd.admin_port = port
+    if not port:
+        print("Admin page: off (admin port 0).")
+        return
+    if httpd.ssl_context is None:
+        print("Admin page: off until HTTPS is on (secretspace-setup tls).")
+        httpd.admin_port = 0
+        return
+    if port == httpd.server_address[1]:
+        print(f"Admin page: off, its port {port} is the sync port.")
+        httpd.admin_port = 0
+        return
+    state = AdminState(httpd, port, networks,
+                       settings_path=getattr(args, "settings", None),
+                       backup_dir=getattr(args, "backup_dir", None))
+    try:
+        admin = make_admin_server(httpd, args.host, state)
+    except OSError as e:
+        print(f"Admin page: cannot listen on {args.host}:{port} "
+              f"({e.strerror or e}); it is off. The sync server runs on.")
+        httpd.admin_port = 0
+        return
+    threading.Thread(target=admin.serve_forever, daemon=True,
+                     name="admin-page").start()
+    httpd.admin_httpd = admin
+    print(f"Admin page on https://{args.host}:{port}/admin (answers "
+          f"{', '.join(str(n) for n in networks)})")
 
 
 def load_token(args) -> str:
@@ -2368,6 +4069,7 @@ class SyncServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.started_at = utc_now()
+        self.started = time.time()
         self.recent_log = collections.deque(maxlen=RECENT_LOG_LINES)
 
     def finish_request(self, request, client_address):
@@ -2427,14 +4129,6 @@ class SyncServer(ThreadingHTTPServer):
         if request.fileno() == -1:       # handed to TLS and ended already
             return
         self._end_gracefully(request)
-
-
-def admin_add_command(name: str) -> str:
-    """What makes ``name`` an admin, typed on this server."""
-    if os.name == "nt":
-        return (f'"C:\\Program Files\\SecretSpace Server\\'
-                f'SecretSpace-Server-Setup.exe" admin add {name}')
-    return f"sudo secretspace-setup admin add {name}"
 
 
 def certificate_facts(path: str) -> dict:
@@ -2531,6 +4225,20 @@ def main(argv=None):
                         help="write the log here, with timestamps, instead "
                              "of to the console (Windows: nothing reads the "
                              "console of a scheduled task)")
+    parser.add_argument("--admin-port", metavar="PORT",
+                        help="port of the admin web page (default: "
+                             "$SECRETSPACE_ADMIN_PORT, else 443; 0 turns it "
+                             "off). It needs HTTPS.")
+    parser.add_argument("--admin-networks", metavar="CIDRS",
+                        help="who may open the admin page, comma-separated "
+                             "(default: $SECRETSPACE_ADMIN_NETWORKS, else "
+                             "loopback and the private ranges)")
+    parser.add_argument("--settings", metavar="FILE",
+                        help="sync.env, read by the admin page to show the "
+                             "firewall settings")
+    parser.add_argument("--backup-dir", metavar="DIR",
+                        help="where the admin page keeps backups (default: "
+                             "backups beside the store)")
     parser.add_argument("--retry-bind", type=int, default=0, metavar="SECONDS",
                         help="if the address cannot be bound yet, retry this "
                              "often instead of exiting (a network that comes "
@@ -2561,6 +4269,7 @@ def main(argv=None):
                      f"{key}: {e}. Make them again with the setup's `tls` "
                      "command, or check that this user can read them.")
         scheme = "https"
+    start_admin(httpd, args)
 
     # flush: under systemd stdout is a pipe and fully buffered, so without it
     # these lines never reach the journal while the server is running -- and

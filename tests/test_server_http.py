@@ -112,7 +112,7 @@ def test_health_answers_without_a_token(server):
                     "min_client": secretspace_server.MIN_CLIENT, "api": [1, 2],
                     "features": ["vaults", "sharing", "recovery", "signed-keys",
                                  "format-2", "admin", "pq1", "pq2",
-                                 "pq-only"]}
+                                 "pq-only", "admin-web"]}
 
 
 @pytest.mark.parametrize("header", [

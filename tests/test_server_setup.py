@@ -511,7 +511,8 @@ def test_windows_one_network_comes_back_as_an_object_not_a_list():
 
 def test_windows_setup_creates_the_startup_task(tmp_path):
     out, system = win_setup(tmp_path, answers=["", "9443", ""])
-    [task] = system.ran("Register-ScheduledTask")
+    [task] = [t for t in system.ran("Register-ScheduledTask")
+              if "'SecretSpace Sync Server'" in t]
     assert "LOCAL SERVICE" in task and "-AtStartup" in task
     assert "[TimeSpan]::Zero" in task            # no 72-hour time limit
     assert "--host 0.0.0.0 --port 9443" in task
@@ -547,8 +548,9 @@ def test_windows_token_is_locked_down_and_shown_once(tmp_path):
     assert token in out
     [acl] = system.ran("icacls " + str(tmp_path / "token"))
     assert "/inheritance:r" in acl and "*S-1-5-19:R" in acl
-    # The store and logs are writable by the service account.
-    assert len(system.ran("*S-1-5-19:(OI)(CI)M")) == 2
+    # The store, logs and backups are writable by the service account, and
+    # so is the admin helper's request folder.
+    assert len(system.ran("*S-1-5-19:(OI)(CI)M")) == 4
 
 
 def test_windows_rerunning_setup_replaces_the_task(tmp_path):
@@ -667,7 +669,7 @@ def test_the_menu_offers_network_port_and_the_token(tmp_path):
     assert "2) Replace the token" in out
     assert "3) Show the token" in out
     assert "4) Turn HTTPS on (a new certificate)" in out
-    assert "5) Server admins (who may use the admin window)" in out
+    assert "5) Admin web page (admins, port)" in out
     assert "6) Close" in out
 
 
@@ -720,169 +722,3 @@ def test_the_menu_does_not_add_a_second_press_enter(tmp_path):
     assert asked == ["Choice: "]
 
 
-# --- server admins (DESIGN-ADMIN.md) -----------------------------------------
-
-def make_account(store, name):
-    """An account as the server stores it (only what the setup looks at)."""
-    folder = store / "_v2" / "accounts"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / (name.lower() + ".json")).write_text(
-        json.dumps({"username": name}), encoding="utf-8")
-
-
-def admins_file(store):
-    return store / "_v2" / secretspace_server.ADMINS_FILE
-
-
-@pytest.fixture
-def owned(monkeypatch):
-    """Stands in for the chown to the service user; records each path."""
-    paths = []
-    monkeypatch.setattr(secretspace_setup, "_own_file",
-                        lambda path: paths.append(path) or True)
-    return paths
-
-
-def admin_cmd(tmp_path, *argv, platform="linux", answers=()):
-    store = tmp_path / "store"
-    extra = ["--store", str(store)] if platform == "linux" else []
-    return run_setup(tmp_path, answers, ["admin", *extra, *argv],
-                     platform=platform)
-
-
-def test_admin_is_off_until_an_admin_is_added(tmp_path):
-    out, _ = admin_cmd(tmp_path, "list")
-    assert out == "Admin is off (no admins)."
-
-
-def test_admin_add_writes_the_file_the_server_reads(tmp_path, owned):
-    store = tmp_path / "store"
-    make_account(store, "alice")
-    out, system = admin_cmd(tmp_path, "add", "alice")
-    assert json.loads(admins_file(store).read_text()) == {"admins": ["alice"]}
-    assert secretspace_server.AccountStore(str(store)).admins() == ["alice"]
-    assert "Settings -> Sync -> Server admin" in out
-    assert "signed in as alice" in out and "Windows 4.14 / Linux 2.12" in out
-    assert "no restart needed" in out
-    assert not system.restarted and not system.calls
-
-
-def test_admin_add_gives_the_file_to_the_service_user_on_linux(tmp_path, owned):
-    make_account(tmp_path / "store", "alice")
-    admin_cmd(tmp_path, "add", "alice")
-    assert owned == [str(admins_file(tmp_path / "store"))]
-
-
-def test_admin_on_windows_uses_the_store_beside_sync_env(tmp_path, owned):
-    make_account(tmp_path / "store", "alice")
-    admin_cmd(tmp_path, "add", "alice", platform="windows")
-    assert json.loads(admins_file(tmp_path / "store").read_text()) == \
-        {"admins": ["alice"]}
-    assert owned == []                  # the folder's ACL covers it there
-
-
-def test_admin_on_linux_defaults_to_the_services_store():
-    args = secretspace_setup.parse_args(["--platform", "linux", "admin",
-                                         "list"])
-    assert secretspace_setup.store_dir(args) == "/var/lib/secretspace/store"
-
-
-def test_admin_add_twice_keeps_one_entry(tmp_path, owned):
-    store = tmp_path / "store"
-    make_account(store, "alice")
-    admin_cmd(tmp_path, "add", "alice")
-    out, _ = admin_cmd(tmp_path, "add", "alice")
-    assert "already" in out
-    assert json.loads(admins_file(store).read_text()) == {"admins": ["alice"]}
-
-
-def test_admin_add_keeps_the_others(tmp_path, owned):
-    store = tmp_path / "store"
-    make_account(store, "bob")
-    make_account(store, "alice")
-    admin_cmd(tmp_path, "add", "bob")
-    admin_cmd(tmp_path, "add", "alice")
-    assert json.loads(admins_file(store).read_text()) == \
-        {"admins": ["alice", "bob"]}
-    out, _ = admin_cmd(tmp_path, "list")
-    assert out == "Server admins:\n  alice\n  bob"
-
-
-def test_admin_add_refuses_an_account_that_does_not_exist(tmp_path, owned):
-    make_account(tmp_path / "store", "alice")
-    with pytest.raises(SystemExit) as stop:
-        admin_cmd(tmp_path, "add", "mallory")
-    assert "no account mallory" in str(stop.value)
-    assert not admins_file(tmp_path / "store").exists()
-
-
-def test_admin_add_on_a_server_without_accounts_says_so(tmp_path, owned):
-    with pytest.raises(SystemExit) as stop:
-        admin_cmd(tmp_path, "add", "alice")
-    assert "no accounts yet" in str(stop.value)
-    assert not admins_file(tmp_path / "store").exists()
-
-
-def test_admin_add_says_names_are_case_sensitive(tmp_path, owned):
-    make_account(tmp_path / "store", "Alice")
-    with pytest.raises(SystemExit) as stop:
-        admin_cmd(tmp_path, "add", "alice")
-    assert "names are case-sensitive" in str(stop.value)
-    assert "Alice" in str(stop.value)
-    assert not admins_file(tmp_path / "store").exists()
-
-
-def test_admin_remove_takes_it_off_the_list(tmp_path, owned):
-    store = tmp_path / "store"
-    make_account(store, "alice")
-    make_account(store, "bob")
-    admin_cmd(tmp_path, "add", "alice")
-    admin_cmd(tmp_path, "add", "bob")
-    owned.clear()
-    out, _ = admin_cmd(tmp_path, "remove", "alice")
-    assert "alice is no longer a server admin" in out
-    assert json.loads(admins_file(store).read_text()) == {"admins": ["bob"]}
-    assert owned == [str(admins_file(store))]
-    out, _ = admin_cmd(tmp_path, "remove", "bob")
-    assert "Admin is off" in out
-    assert json.loads(admins_file(store).read_text()) == {"admins": []}
-
-
-def test_admin_remove_of_a_name_not_on_the_list_says_so(tmp_path, owned):
-    store = tmp_path / "store"
-    make_account(store, "Alice")
-    admin_cmd(tmp_path, "add", "Alice")
-    before = admins_file(store).read_text()
-    out, _ = admin_cmd(tmp_path, "remove", "alice")
-    assert "alice was not a server admin; nothing changed" in out
-    assert "case-sensitive" in out
-    assert admins_file(store).read_text() == before
-
-
-def test_admin_list_marks_a_name_whose_account_is_gone(tmp_path):
-    store = tmp_path / "store"
-    secretspace_server.AccountStore(str(store)).set_admins(["ghost"])
-    out, _ = admin_cmd(tmp_path, "list")
-    assert "ghost  (no such account on this server)" in out
-
-
-def test_admin_needs_an_action():
-    with pytest.raises(SystemExit):
-        secretspace_setup.parse_args(["admin"])
-
-
-def test_the_menu_adds_an_admin(tmp_path, owned):
-    make_account(tmp_path / "store", "alice")
-    out, _ = run_setup(tmp_path, answers=["5", "add alice", "5", "", "6"],
-                       argv=["menu"], platform="windows")
-    assert "alice is now a server admin" in out
-    assert "Server admins:\n  alice" in out
-    assert json.loads(admins_file(tmp_path / "store").read_text()) == \
-        {"admins": ["alice"]}
-
-
-def test_the_menu_shows_a_refused_admin_and_carries_on(tmp_path, owned):
-    out, _ = run_setup(tmp_path, answers=["5", "add nobody", "6"],
-                       argv=["menu"], platform="windows")
-    assert "no account nobody" in out
-    assert "6) Close" in out
