@@ -274,6 +274,41 @@ def test_the_server_reads_what_the_setup_writes(tmp_path):
     assert secretspace_server.read_settings_file(str(tmp_path / "sync.env")) == env
 
 
+def test_running_the_setup_again_leaves_sync_env_byte_identical(tmp_path):
+    """What an upgrade runs (`setup --keep`, the Windows installer's step)
+    rewrites nothing that is there: the file stays byte for byte the same,
+    with HTTPS on and the admin settings set, however often it runs."""
+    set_up(tmp_path)
+    env = tmp_path / "sync.env"
+    env.write_text(secretspace_setup.render_env(
+        "0.0.0.0", 8787, ["192.168.0.1"],
+        tls=(str(tmp_path / "server.crt"), str(tmp_path / "server.key")),
+        admin={"ADMIN_PORT": "8443", "ADMIN_NETWORKS": "10.8.0.0/24"}),
+        encoding="utf-8", newline="")
+    before = env.read_bytes()
+    for platform in ("linux", "linux", "windows"):
+        run_setup(tmp_path, argv=["setup", "--keep"], platform=platform)
+        assert env.read_bytes() == before, platform
+
+
+def test_a_helper_change_undone_leaves_sync_env_byte_identical(tmp_path):
+    """firewall-allow then firewall-remove, as the deb CI does through the
+    helper: the file is the same bytes as before."""
+    run_setup(tmp_path, argv=["setup", "--host", "0.0.0.0", "--port", "8787"])
+    env = tmp_path / "sync.env"
+    env.write_text(secretspace_setup.render_env(
+        "0.0.0.0", 8787, tls=("/etc/secretspace/server.crt",
+                              "/etc/secretspace/server.key")),
+        encoding="utf-8", newline="")
+    before = env.read_bytes()
+    for action in ("firewall-allow", "firewall-remove"):
+        reply, _ = secretspace_setup.helper_dispatch(
+            {"action": action, "args": ["10.99.0.0/16"]}, str(tmp_path),
+            "linux", FakeSystem())
+        assert reply["ok"], reply
+    assert env.read_bytes() == before
+
+
 def test_render_env_writes_only_the_admin_keys():
     text = secretspace_setup.render_env("0.0.0.0", 8787, admin={
         "ADMIN_PORT": "443", "ADMIN_NETWORKS": "", "HOST": "evil"})
@@ -329,7 +364,9 @@ def test_task_arguments():
     words = shlex.split(args, posix=False)
     assert words[words.index("--admin-port") + 1] == "443"
     assert words[words.index("--admin-networks") + 1] == "10.0.0.0/8,192.168.0.0/16"
-    assert '"C:\\ProgramData\\SecretSpace Server\\sync.env"' in args
+    # Built as the store, token and log paths are (backslashes on Windows).
+    settings = os.path.join(r"C:\ProgramData\SecretSpace Server", "sync.env")
+    assert words[words.index("--settings") + 1].strip('"') == settings
     plain = secretspace_setup.task_arguments(r"C:\x", "0.0.0.0", 9000)
     assert "--admin-port" not in plain and "--admin-networks" not in plain
 
