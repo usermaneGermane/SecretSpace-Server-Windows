@@ -68,7 +68,7 @@ PCs — or both on one PC.
 |---|---|
 | `SecretSpace-Server-Installer.exe` | **installs** (or upgrades) the server — the download |
 | `SecretSpace-Server.exe` | **is** the server; the startup task runs it, you never need to |
-| `SecretSpace-Server-Setup.exe` | **changes the settings** — network, port, token, server admins. Installs and unpacks nothing |
+| `SecretSpace-Server-Setup.exe` | **changes the settings** — network, port, token, the admin web page. Installs and unpacks nothing. Its SYSTEM task is also the admin page's helper |
 
 ## Install
 
@@ -93,7 +93,8 @@ The setup did the rest:
 | the programs | `C:\Program Files\SecretSpace Server\` (`SecretSpace-Server.exe`, `SecretSpace-Server-Setup.exe`) |
 | settings, token, vaults, log | `C:\ProgramData\SecretSpace Server\` (`sync.env`, `token`, `store\`, `logs\server.log`) |
 | starts with Windows, nobody logged in | Task Scheduler → **SecretSpace Sync Server**, as LOCAL SERVICE |
-| firewall | Windows Defender Firewall → inbound rule **SecretSpace Sync Server (TCP *port*)**, open to the networks this PC is on (or just the one you picked) |
+| firewall | Windows Defender Firewall → inbound rule **SecretSpace Sync Server (TCP *port*)**, open to the networks this PC is on (or just the one you picked); and **SecretSpace Admin Page (TCP 443)**, for the local subnet only |
+| the admin web page's helper | Task Scheduler → **SecretSpace Admin Helper**, as SYSTEM; its folders `admin-requests\` and `admin-replies\` |
 
 The token is readable by administrators and the server only. It is never
 passed on the command line, which every user on the machine can read.
@@ -141,7 +142,7 @@ administrator rights) and it shows where the server listens now, then:
   2) Replace the token
   3) Show the token
   4) Turn HTTPS on (a new certificate)
-  5) Server admins (who may use the admin window)
+  5) Admin web page (admins, port)
   6) Close
 ```
 
@@ -175,29 +176,103 @@ the address, and press **Save & sync**. A leaked token lets someone read and
 overwrite the encrypted blobs, never decrypt them — but replace it anyway,
 and if the vault might have been copied, change the master password too.
 
-## Server admins
+## Server admin web page (5.1.0)
 
-The app's **Server admin** window (Settings → Sync → **Server admin…**)
-shows the server's status, its accounts and its log, and sets the sign-up
-code. Only an account on the server's admin list can open it, and only the
-setup changes the list, as an administrator on this PC — nobody can make
-themselves an admin over the network. Admin is off until an account is
-added.
+From 5.1.0 the server is managed in a browser, on a web page the server
+itself serves: `https://<server>/admin`. It replaces the *Server admin*
+window of the 5.0 apps (which now only says where the page is). The setup
+stays: everything below can also be done with `SecretSpace-Server-Setup.exe`.
 
-Choose **Server admins** in the menu: it shows the list, then type
-`add NAME` or `remove NAME`. Or from an administrator terminal:
+**Set a password, then open the page.** Web admins are not SecretSpace
+accounts: each has a name and a password, kept on the server as a scrypt
+hash in `C:\ProgramData\SecretSpace Server\store\_v2\admin_web.json`.
+Choose **Admin web page** in the setup's menu and type `password NAME`, or
+from an administrator terminal:
 
 ```
-"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin add NAME
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin password NAME
 "C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin remove NAME
 "C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin list
 ```
 
-`NAME` is the username of an account on this server, exactly as it was
-created: names are case-sensitive, and a name that is not an account is
-refused. The list is `C:\ProgramData\SecretSpace Server\store\_v2\admins.json`.
-The server reads it on every request, so nothing needs a restart. The
-window needs the app Windows 4.14 / Linux 2.12 or newer.
+The password is asked twice (`--password-stdin` reads it from one line of
+standard input, for a script). Then open `https://<server>/admin` on a PC on
+the same network and log in. The browser warns about the certificate the
+first time, as it is the server's own: check that its SHA-256 is the one
+`"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" tls show` prints, then accept it. The page needs HTTPS (**Turn
+HTTPS on** in the menu).
+
+**What it does:**
+
+| Page | Shows | Does |
+|---|---|---|
+| Status | version, uptime, platform, disk, store size, accounts and vaults, the HTTPS certificate (expiry, SHA-256), the ports, the oldest apps served, whether an update is out (only when you ask) | check for an update, update, restart |
+| Accounts | name, created, last login, vaults, size, disabled, post-quantum keys | disable, enable, delete (refused while it is the only owner of a vault others are in) |
+| Vaults | id, owners, members and roles, key generation, all post-quantum or not, size, last change — not the name, which is encrypted on the devices | take a member out, delete a vault (kept in `_v2\deleted`) |
+| Sign-up | open or closed, the code | a new code, close sign-up, show the token |
+| Web admins | names, last login | add, change a password, remove (not yourself) |
+| Log | logins, failed logins, every admin action, recent requests | filter, download as CSV |
+| Network & HTTPS | the sync port, the page's port, extra firewall addresses, the certificate | change a port, let an address in or out, make a new certificate (every device then needs the new certificate file) |
+| Backups | the backups in `C:\ProgramData\SecretSpace Server\backups` | make one now, delete old ones |
+
+Taking a member out of a vault does not change the vault's key — the server
+cannot — so an owner should give the vault a new key from a device after it.
+
+**Its port and who may open it.** The page listens on **443** (sync stays on
+its own port, so no device changes), with the same certificate as the sync
+port. The setup opens 443 in Windows Firewall for the local subnet only, and
+the page itself answers only **this PC and the private ranges** (10/8,
+172.16/12, 192.168/16, fc00::/7, fe80::/10); anyone else gets 403 before any
+login page.
+
+```
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin port 443                  (or another; 0 turns the page off)
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin networks 192.168.1.0/24   (narrow it, or widen it: default,100.64.0.0/10)
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin networks default          (back to the private ranges)
+```
+
+Both go into `sync.env` (`SECRETSPACE_ADMIN_PORT`,
+`SECRETSPACE_ADMIN_NETWORKS`), the task and the firewall rule, and the
+server restarts.
+
+**Security:**
+
+- Plain HTML and a little JavaScript from the server itself; no external
+  scripts, styles or fonts. `Content-Security-Policy: default-src 'self';
+  frame-ancestors 'none'` (and `form-action 'self'`), and `Cache-Control:
+  no-store` on every page.
+- A login is a `__Host-ssadmin` cookie (`HttpOnly; Secure; SameSite=Strict`),
+  kept in memory: it ends after 30 minutes without a click, after 8 hours in
+  all, and when the server restarts. It works only from the address that
+  logged in.
+- Every form carries a per-login token, and every POST must come from the
+  page itself (its `Origin`).
+- 5 failed logins in 15 minutes, per address and per name, pause logging in:
+  30 seconds, doubling with each further failure. Failed logins are logged.
+- Every change is in the log, with the admin's name and address.
+- What needs administrator rights — a port, the firewall, a new
+  certificate, an update, a restart — asks for your password again first.
+
+**The helper.** The server runs as LOCAL SERVICE, never as an administrator.
+What needs more goes to the **SecretSpace Admin Helper** task, which the
+installer adds: it runs `SecretSpace-Server-Setup.exe admin-helper` as
+SYSTEM and takes request files from `C:\ProgramData\SecretSpace
+Server\admin-requests`, a folder only SYSTEM, administrators and the server
+may write. It takes **only** these actions, checks every argument, and runs
+them as the setup's own commands — never a shell:
+
+| Action | What it does |
+|---|---|
+| `set-port sync N` / `set-port admin N` | the sync port (1024–65535) or the page's (0 = off), then a restart |
+| `firewall-allow CIDR` / `firewall-remove CIDR` | an extra address or network in the firewall rule (never everyone) |
+| `tls-new [HOST]` | a new certificate, also for HOST if given, then a restart |
+| `update` | downloads `SecretSpace-Server-Installer.exe` of the newest release from GitHub, checks it against the SHA-256 in that release's `SHA256SUMS.txt`, and runs it silently |
+| `restart` | restart the server's task |
+
+Note: LOCAL SERVICE is an account many Windows services share. Any of them
+could also drop a request in that folder — as any of them can already read
+the store and the token, which LOCAL SERVICE must be able to read. The
+helper's fixed list keeps what such a request can do to these actions.
 
 ## Upgrading
 
@@ -237,8 +312,8 @@ and renaming the data folder back by hand.
 
 ## Uninstalling
 
-Settings → Apps → **SecretSpace Server** removes the programs, the task and the
-firewall rule, and **keeps** `C:\ProgramData\SecretSpace Server` — your vaults.
+Settings → Apps → **SecretSpace Server** removes the programs, the two tasks and the
+firewall rules, and **keeps** `C:\ProgramData\SecretSpace Server` — your vaults.
 Delete that folder yourself if you are sure.
 
 ## Troubleshooting
@@ -699,7 +774,9 @@ This server is not a backup. It holds one copy of a file your PCs also hold,
 and it will happily store a vault you damaged. Keep
 `C:\ProgramData\SecretSpace Server\store` in whatever backs up the rest of the
 machine — the contents are encrypted, so a backup of it is no more sensitive
-than the vault itself.
+than the vault itself. The admin web page's **Backups** makes a copy of the
+store on demand, in `C:\ProgramData\SecretSpace Server\backups` on the same
+disk: copy those elsewhere too.
 
 ## What it does not do
 
@@ -741,6 +818,16 @@ uninstalls it, and checks the vaults folder is still there. A tag
 `SHA256SUMS.txt`, which is published once its notes are written. Every pull
 request builds and checks the installer the same way and keeps it as a
 workflow artifact.
+
+### The admin API is gone (5.1.0)
+
+`/v2/admin/...` — the API of the 5.0 apps' *Server admin* window — answers
+**410** with `Server admin moved to the web page: https://<server>/admin`,
+logged in or not. `/health` keeps `"admin"` among its features so that
+those apps still ask and show that answer, and adds `"admin-web"`. The
+account-based admin list (`_v2\admins.json`) is no longer read; web admins
+are in `_v2\admin_web.json` (see
+[Server admin web page](#server-admin-web-page-510)).
 
 <!-- compatibility:start (the same text in all five repositories; tests/test_compatibility.py checks it) -->
 ## Compatibility

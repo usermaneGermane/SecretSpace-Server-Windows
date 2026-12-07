@@ -12,9 +12,15 @@
 ; runs SecretSpace-Server-Setup.exe in a console window, which asks for the
 ; network and port and creates:
 ;   - %ProgramData%\SecretSpace Server\  sync.env, token, store\, logs\
-;   - a Windows Firewall rule (group "SecretSpace Sync Server")
+;   - Windows Firewall rules (group "SecretSpace Sync Server"): the sync
+;     port, and the admin web page's port (443) for the local subnet only
 ;   - a Task Scheduler task "SecretSpace Sync Server" that starts the server
 ;     at boot as LOCAL SERVICE
+;   - a Task Scheduler task "SecretSpace Admin Helper" (SYSTEM): the admin
+;     web page's privileged helper, which takes request files from
+;     %ProgramData%\SecretSpace Server\admin-requests (writable by SYSTEM,
+;     administrators and the server only) and does the few allowed actions
+;     that need administrator rights
 ; An upgrade keeps the saved network and port without asking. Uninstalling
 ; removes the task and the firewall rule and KEEPS %ProgramData%\SecretSpace
 ; Server, because that is where the vaults are.
@@ -85,6 +91,7 @@ Name: "{autoprograms}\SecretSpace Server\Show the token"; Filename: "{app}\Secre
 Name: "{autoprograms}\SecretSpace Server\Turn HTTPS on"; Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "--pause tls"
 Name: "{autoprograms}\SecretSpace Server\Replace the token"; Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "--pause new-token"
 Name: "{autoprograms}\SecretSpace Server\Server log"; Filename: "{commonappdata}\SecretSpace Server\logs\server.log"
+Name: "{autoprograms}\SecretSpace Server\Set an admin web page password"; Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "--pause menu"
 
 [Run]
 ; Upgrade: same network and port, task re-pointed at this copy, restarted.
@@ -137,13 +144,18 @@ begin
   Result := (not WasInstalled) and not WizardSilent;
 end;
 
-{ The running server holds its files open: stop it before replacing them.
-  Setup starts it again afterwards. }
+{ The running server and the admin helper hold their files open: stop
+  them before replacing them. Setup starts them again afterwards. An update
+  started from the admin web page runs this installer from the helper, so
+  the helper is ended here; the installer was started outside its task and
+  carries on. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "SecretSpace Sync Server"',
+       '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "SecretSpace Admin Helper"',
        '', SW_HIDE, ewWaitUntilTerminated, Code);
   { The task of an install from before the rename. }
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "PassMan Sync Server"',
@@ -158,6 +170,10 @@ var
   Code: Integer;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "SecretSpace Sync Server"',
          '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "SecretSpace Admin Helper"',
+         '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
 end;

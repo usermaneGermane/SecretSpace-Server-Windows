@@ -5,7 +5,10 @@ SecretSpace-Server-Setup.exe -- changes the Windows server's settings.
     SecretSpace-Server-Setup.exe setup         network and port
     SecretSpace-Server-Setup.exe new-token     replace the token
     SecretSpace-Server-Setup.exe show-token    print the token
-    SecretSpace-Server-Setup.exe remove        remove the task and firewall rule
+    SecretSpace-Server-Setup.exe remove        remove the tasks and firewall rules
+    SecretSpace-Server-Setup.exe admin password NAME   a web admin's password
+    SecretSpace-Server-Setup.exe admin-helper  the admin page's helper (its
+                                               SYSTEM task runs this)
 
 It installs nothing and unpacks nothing: it rewrites
 %ProgramData%\\SecretSpace Server\\sync.env, replaces the firewall rule and the
@@ -22,6 +25,13 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import secretspace_setup                                            # noqa: E402
+import secretspace_server                                           # noqa: E402
+from version import __version__                                     # noqa: E402
+
+# Built, there is no version.py beside the server for it to read; the admin
+# helper (`admin-helper`, which this program runs as) compares it with the
+# newest release before an update.
+secretspace_server.SERVER_VERSION = __version__
 
 
 def main(argv=None):
