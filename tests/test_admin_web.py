@@ -183,7 +183,9 @@ def test_every_page_has_the_security_headers(admin):
             "default-src 'self'; frame-ancestors 'none'"), path
         assert headers["X-Content-Type-Options"] == "nosniff"
         assert headers["X-Frame-Options"] == "DENY"
-        assert headers["Referrer-Policy"] == "no-referrer"
+        # A real browser sends "Origin: null" on its own form under
+        # no-referrer, which the Origin check refuses (5.1.0 bug).
+        assert headers["Referrer-Policy"] == "same-origin"
         assert "Python" not in headers["Server"]
 
 
