@@ -76,6 +76,22 @@ def test_a_named_python_that_fails_is_not_replaced_by_another():
     assert build.find_python(runner, environ={build.PYTHON_ENV: "broken.exe"}) is None
 
 
+def test_the_admin_pages_font_is_required_and_bundled():
+    import re
+    sys.path.insert(0, os.path.join(PROJECT, "server"))
+    import secretspace_server
+    names = sorted(name for name, _ in secretspace_server.ADMIN_ASSETS.values())
+    for name in names:
+        assert os.path.join("server", "admin_assets", name) in build.REQUIRED_FILES
+    with open(os.path.join(PROJECT, "server", "SecretSpace-Server.spec"),
+              encoding="utf-8") as f:
+        spec = f.read()
+    listed = re.search(r"for name in \(([^)]*)\)", spec).group(1)
+    assert sorted(re.findall(r"'([^']+)'", listed)) == names
+    # Into _internal\admin_assets, where the server looks (sys._MEIPASS).
+    assert f"'{secretspace_server.ADMIN_ASSET_DIR}')" in spec
+
+
 def test_the_licence_page_and_pictures_are_required():
     for name in ("LICENSE", os.path.join("installer", "licence-notice.txt"),
                  os.path.join("installer", "wizard-large-200.bmp"),

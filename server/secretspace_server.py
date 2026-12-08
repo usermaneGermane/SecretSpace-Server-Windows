@@ -2862,55 +2862,154 @@ def read_settings_file(path) -> dict:
 
 
 # -- the page ------------------------------------------------------------------
+# The look of the SecretSpace desktop app in its dark mode ("Soft", the
+# app's DESIGN-LOOK.md): every colour is the dark half of a token of the
+# app's theme.py, named beside it; sizes are its type scale (T), space comes
+# in its steps of 4 (SP) and corners are its radii (R). Cards have no
+# outline, as in the app. Green is for the one main action of a screen and
+# for what is selected; red is for what deletes or refuses.
 ADMIN_CSS = """\
-:root{--bg:#f5f6f8;--fg:#1c2230;--muted:#5d6678;--card:#fff;--line:#d8dce4;
---accent:#2d6bd9;--danger:#b83227;--ok:#1d7f48;--warn:#9a6400}
-@media (prefers-color-scheme: dark){:root{--bg:#14171d;--fg:#e5e8ee;
---muted:#9aa3b3;--card:#1c2028;--line:#2d333f;--accent:#5d8ff0;
---danger:#e2675c;--ok:#4cc38a;--warn:#e0b050}}
+@font-face{font-family:"Manrope";font-style:normal;font-weight:400;
+font-display:swap;src:url("/admin/fonts/Manrope-Regular.ttf") format("truetype")}
+@font-face{font-family:"Manrope";font-style:normal;font-weight:700;
+font-display:swap;src:url("/admin/fonts/Manrope-Bold.ttf") format("truetype")}
+:root{color-scheme:dark;
+--bg:#15161A;           /* theme.BG, the window */
+--bar:#1A1C21;          /* theme.HEADER_BG, the top bar */
+--card:#1F2127;         /* theme.CARD */
+--hover:#2A2D36;        /* theme.CARD_HOVER, also a quiet button */
+--selected:#1F3128;     /* theme.SELECTED, the page you are on; success */
+--input:#191B20;        /* theme.INPUT_BG, a field */
+--line:#2E313A;         /* theme.BORDER, lines inside a card */
+--fg:#F0F1F4;           /* theme.TEXT */
+--muted:#A2A8B3;        /* theme.MUTED, quiet text */
+--green:#56E39F;        /* theme.GREEN, the accent */
+--green-hover:#3FCB87;  /* theme.GREEN_HOVER */
+--on-green:#05230F;     /* theme.ON_ACCENT, text on the green */
+--danger:#F2766E;       /* theme.DANGER */
+--danger-hover:#FF938A; /* theme.DANGER_HOVER */
+--on-danger:#2A0603;    /* theme.ON_DANGER, text on the red */
+--warn:#F2B955}         /* theme.WARN */
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
-font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;
-padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
-header strong{margin-right:8px}
+font:14px/1.5 "Manrope","Segoe UI","DejaVu Sans",system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;
+padding:12px 24px;background:var(--bar)}
+header strong{font-size:19px;margin-right:8px}
 nav{display:flex;flex-wrap:wrap;gap:4px}
-nav a{color:var(--fg);text-decoration:none;padding:4px 10px;border-radius:6px}
-nav a.on,nav a:hover{background:var(--bg);color:var(--accent)}
+nav a{color:var(--fg);text-decoration:none;font-size:13px;font-weight:700;
+padding:8px 12px;border-radius:10px}
+nav a:hover{background:var(--hover)}
+nav a.on{background:var(--selected);color:var(--green)}
 header form{margin-left:auto}
-main{max-width:1120px;margin:0 auto;padding:16px}
-h1{font-size:1.4em;margin:8px 0 16px}
-h2{font-size:1.1em;margin:0 0 10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:8px;
-padding:14px 16px;margin:0 0 16px}
+main{max-width:1120px;margin:0 auto;padding:24px}
+main:has(.login){max-width:468px;padding-top:40px}
+h1{font-size:26px;line-height:1.25;margin:8px 0 24px}
+h2{font-size:15px;margin:0 0 12px}
+p{margin:0 0 12px}
+a{color:var(--green)}
+.card{background:var(--card);border-radius:16px;padding:20px 24px;
+margin:0 0 16px}
+.card>:last-child{margin-bottom:0}
 .scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);
+th,td{text-align:left;padding:12px;border-bottom:1px solid var(--line);
 vertical-align:top}
-th{color:var(--muted);font-weight:600;white-space:nowrap}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0}
+tr:last-child td{border-bottom:0}
+th{color:var(--muted);font-size:12px;font-weight:700;white-space:nowrap;
+padding-top:0}
+td form.row{margin:0 0 8px}
+td form.row:last-child{margin:0}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:8px 24px;
+margin:0 0 16px}
 dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
-.flash{padding:10px 14px;border-radius:8px;margin:0 0 16px;
-border:1px solid var(--ok);white-space:pre-wrap;overflow-wrap:anywhere}
-.flash.error{border-color:var(--danger)}
+.flash{padding:12px 16px;border-radius:12px;margin:0 0 16px;
+background:var(--selected);color:var(--fg);border:1px solid var(--green);
+white-space:pre-wrap;overflow-wrap:anywhere}
+.flash.error{background:var(--card);color:var(--danger);
+border-color:var(--danger)}
 .muted{color:var(--muted)}.warn{color:var(--warn)}
-.bad{color:var(--danger)}.good{color:var(--ok)}
-code,pre{font-family:ui-monospace,Consolas,monospace;font-size:.92em}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.bad{color:var(--danger);font-weight:700}.good{color:var(--green);font-weight:700}
+p.muted{font-size:13px}
+code,pre{font-family:ui-monospace,Consolas,"DejaVu Sans Mono",monospace;
+font-size:13px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:var(--muted)}
 form{margin:0}
-form.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}
-input,select{font:inherit;color:var(--fg);background:var(--bg);
-border:1px solid var(--line);border-radius:6px;padding:5px 8px;max-width:100%}
-button{font:inherit;cursor:pointer;color:#fff;background:var(--accent);
-border:0;border-radius:6px;padding:5px 12px}
-button.plain{background:transparent;color:var(--accent);
-border:1px solid var(--line)}
-button.danger{background:var(--danger)}
-.login{max-width:380px;margin:40px auto}
-.login label{display:block;margin:10px 0 4px}
+form.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 12px}
+input,select{font:inherit;font-size:15px;color:var(--fg);background:var(--input);
+border:1px solid var(--line);border-radius:12px;padding:8px 12px;max-width:100%;
+min-height:40px}
+input[size]{box-sizing:content-box;min-height:0;min-width:8em}
+input::placeholder{color:var(--muted);opacity:1}
+input:focus,select:focus{border-color:var(--green)}
+button{font:inherit;font-size:13px;font-weight:700;cursor:pointer;
+color:var(--fg);background:var(--hover);border:0;border-radius:10px;
+padding:8px 16px;min-height:40px}
+button:hover{background:var(--line)}
+button.main{color:var(--on-green);background:var(--green)}
+button.main:hover{background:var(--green-hover)}
+button.danger{color:var(--on-danger);background:var(--danger)}
+button.danger:hover{background:var(--danger-hover)}
+button.plain{color:var(--fg);background:transparent;border:1px solid var(--line)}
+button.plain:hover{background:var(--hover)}
+:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+.login{border-radius:24px;padding:28px}
+.login label{display:block;margin:16px 0 4px;font-size:12px;font-weight:700;
+color:var(--muted)}
+.login form>label:first-of-type{margin-top:0}
 .login input{width:100%}
-.login button{margin-top:14px;width:100%;padding:8px}
+.login form+p{margin-top:16px}
+.login button{margin-top:24px;width:100%;min-height:48px;font-size:14px}
 """
+
+#: Each text colour of ADMIN_CSS on each surface it is drawn on, as
+#: (text, surface) custom properties: WCAG AA wants 4.5:1 for every one of
+#: them (the app's test_look asks the same of theme.py). A test reads the
+#: hex values out of ADMIN_CSS itself.
+ADMIN_CONTRAST = (
+    [(fg, bg) for fg in ("--fg", "--muted", "--green", "--danger", "--warn")
+     for bg in ("--bg", "--bar", "--card", "--input")] +
+    [("--fg", "--hover"), ("--muted", "--hover"),     # quiet button, hover
+     ("--fg", "--line"),                              # a quiet button, hovered
+     ("--fg", "--selected"), ("--green", "--selected"),   # page on, success
+     ("--on-green", "--green"), ("--on-green", "--green-hover"),
+     ("--on-danger", "--danger"), ("--on-danger", "--danger-hover")])
+
+#: The files the admin page serves from admin_assets/ beside this file
+#: (Manrope, SIL Open Font License: Manrope-OFL.txt), by their URL. Nothing
+#: of the request is ever joined to a path: only these names are read.
+ADMIN_ASSETS = {
+    "/admin/fonts/Manrope-Regular.ttf": ("Manrope-Regular.ttf", "font/ttf"),
+    "/admin/fonts/Manrope-Bold.ttf": ("Manrope-Bold.ttf", "font/ttf"),
+    "/admin/fonts/Manrope-OFL.txt": ("Manrope-OFL.txt",
+                                     "text/plain; charset=utf-8"),
+}
+ADMIN_ASSET_DIR = "admin_assets"
+_admin_asset_cache = {}
+
+
+def admin_asset(name: str):
+    """The bytes of one of ADMIN_ASSETS' files, or None when it is not
+    shipped. Looked for beside this file (the .deb, a checkout), then in a
+    PyInstaller bundle's folder (the Windows exe)."""
+    if name not in {file for file, _ in ADMIN_ASSETS.values()}:
+        return None
+    if name in _admin_asset_cache:
+        return _admin_asset_cache[name]
+    folders = [os.path.dirname(os.path.abspath(__file__))]
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        folders.append(bundle)
+    for folder in folders:
+        try:
+            with open(os.path.join(folder, ADMIN_ASSET_DIR, name), "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        _admin_asset_cache[name] = data
+        return data
+    return None
+
 
 ADMIN_JS = """\
 // SecretSpace Server admin page: asks before a form with data-confirm.
@@ -3145,11 +3244,14 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def _post_form(self, session, action: str, inner: str, button: str,
                    confirm: str = "", danger: bool = False,
-                   klass: str = "row") -> str:
+                   klass: str = "row", main: bool = False) -> str:
+        """A form with one button: quiet, red (danger) or, for the one main
+        action of a page, green (main)."""
         ask = f' data-confirm="{_e(confirm)}"' if confirm else ""
+        look = " class=danger" if danger else " class=main" if main else ""
         return (f'<form class="{klass}" method="post" action="{_e(action)}"{ask}>'
                 f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
-                f'{inner}<button{" class=danger" if danger else ""}>'
+                f'{inner}<button{look}>'
                 f"{_e(button)}</button></form>")
 
     @staticmethod
@@ -3195,6 +3297,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/admin/app.js":
             return self._respond(200, ADMIN_JS.encode("utf-8"),
                                  "text/javascript; charset=utf-8")
+        if path in ADMIN_ASSETS:
+            name, kind = ADMIN_ASSETS[path]
+            data = admin_asset(name)
+            if data is None:
+                return self._text(404, "There is no such page.")
+            return self._respond(200, data, kind)
         if path == "/admin/login":
             return self._login_page()
         pages = {"/admin/status": self._status, "/admin/accounts": self._accounts,
@@ -3277,7 +3385,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             '<label for="password">Password</label>'
             '<input id="password" name="password" type="password" required '
             'autocomplete="current-password">'
-            "<button>Log in</button></form>"
+            "<button class=main>Log in</button></form>"
             "<p class=muted>Sessions end after 30 minutes without a click, "
             "and after 8 hours.</p></div>"), status=status,
             headers=[self._cookie_header(ADMIN_LOGIN_COOKIE, token)])
@@ -3367,7 +3475,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "</dl></div>"
         body += '<div class="card"><h2>Update and restart</h2>'
         body += self._post_form(session, "/admin/status/check-update", "",
-                                "Check for update")
+                                "Check for update", main=True)
         body += self._post_form(
             session, "/admin/helper",
             self._hidden("action", "update") + self._password_field(),
@@ -3579,7 +3687,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         body += self._post_form(session, "/admin/signup/new", "", "New code",
                                 confirm="Make a new sign-up code? The old "
                                         "one (or the token) stops working "
-                                        "for sign-up.")
+                                        "for sign-up.", main=True)
         body += self._post_form(session, "/admin/signup/close", "",
                                 "Close sign-up", danger=True,
                                 confirm="Close sign-up?")
@@ -3639,7 +3747,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             'aria-label="New password">'
             '<input type="password" name="again" required autocomplete="new-password" '
             'placeholder="New password again" aria-label="New password again">'
-            + self._password_field(), "Save")
+            + self._password_field(), "Save", main=True)
         body += ("<p class=muted>An existing name gets the new password, and is "
                  "logged out everywhere else. Web admins are not SecretSpace "
                  "accounts. On the server: <code>" +
@@ -3730,7 +3838,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         body = ('<form class="row" method="get" action="/admin/log">'
                 f'<select name="kind" aria-label="Show">{options}</select>'
                 f'<input name="q" value="{_e(text)}" placeholder="Filter" '
-                'aria-label="Filter"><button>Filter</button>'
+                'aria-label="Filter"><button class=main>Filter</button>'
                 f'<a href="/admin/log.csv?{_e(query)}">Download as CSV</a></form>'
                 '<div class="card scroll"><table><tr><th>When</th><th>Event'
                 "</th><th>By</th><th>Address</th><th>Details</th></tr>"
@@ -3764,10 +3872,11 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     # -- Network & HTTPS --------------------------------------------------------------
     def _helper_form(self, session, action, inner, button, confirm="",
-                     danger=False):
+                     danger=False, main=False):
         return self._post_form(session, "/admin/helper",
                                self._hidden("action", action) + inner +
-                               self._password_field(), button, confirm, danger)
+                               self._password_field(), button, confirm, danger,
+                               main=main)
 
     def _network(self, session):
         state, sync = self.state, self.state.sync
@@ -3808,7 +3917,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             session, "firewall-allow",
             '<input name="arg1" required size="18" placeholder="192.168.0.1 or '
             '10.20.0.0/24" aria-label="Address or network to let in">',
-            "Let in")
+            "Let in", main=True)
         cert = getattr(sync, "tls_cert", None)
         facts = certificate_facts(cert) if cert else {}
         body += '</div><div class="card"><h2>HTTPS certificate</h2>'
@@ -3850,7 +3959,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "holds the vaults as the server has them, encrypted.</p>"
                 '<div class="card">' +
                 self._post_form(session, "/admin/backups/make", "",
-                                "Make a backup now") +
+                                "Make a backup now", main=True) +
                 '</div><div class="card scroll"><table><tr><th>Backup</th>'
                 "<th>Made</th><th>Size</th><th></th></tr>"
                 f"{rows or '<tr><td colspan=4 class=muted>No backups yet.</td></tr>'}"

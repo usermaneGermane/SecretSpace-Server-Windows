@@ -28,6 +28,10 @@ REQUIRED_FILES = (
     os.path.join("server", "version.py"),
     os.path.join("server", "build_version.py"),
     os.path.join("server", "SecretSpace-logo.ico"),
+    # The admin web page's font; the spec bundles it into _internal.
+    os.path.join("server", "admin_assets", "Manrope-Regular.ttf"),
+    os.path.join("server", "admin_assets", "Manrope-Bold.ttf"),
+    os.path.join("server", "admin_assets", "Manrope-OFL.txt"),
     os.path.join("installer", "SecretSpace-Server.iss"),
     os.path.join("installer", "licence-notice.txt"),
     "LICENSE",
