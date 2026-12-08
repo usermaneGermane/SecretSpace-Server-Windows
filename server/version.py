@@ -12,7 +12,7 @@ A test version carries a pre-release tag, ``2.0.0-alpha.2``.
 
 import re
 
-__version__ = "5.1.1"
+__version__ = "5.1.2"
 
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-(?:alpha|beta|rc)\.(\d+))?")
 

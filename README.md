@@ -218,6 +218,16 @@ HTTPS on** in the menu).
 Taking a member out of a vault does not change the vault's key — the server
 cannot — so an owner should give the vault a new key from a device after it.
 
+**How it looks (5.1.2).** Like the SecretSpace apps in their dark look: the
+same near-black window and cards, the same green for the one main button of
+a page and for the page you are on, red for what deletes or refuses, and the
+apps' typeface, Manrope. Every colour is one of the apps' own (`theme.py`)
+and every text colour meets WCAG AA (4.5:1) on what it is drawn on, which a
+test checks. The font ships with the server, in `_internal\admin_assets\` in
+the program folder, with its licence (SIL Open Font License,
+`Manrope-OFL.txt`); the page serves only those files, at `/admin/fonts/`.
+Without them it falls back to the system's own sans-serif.
+
 **Its port and who may open it.** The page listens on **443** (sync stays on
 its own port, so no device changes), with the same certificate as the sync
 port. The setup opens 443 in Windows Firewall for the local subnet only, and
@@ -238,9 +248,9 @@ server restarts.
 **Security:**
 
 - Plain HTML and a little JavaScript from the server itself; no external
-  scripts, styles or fonts. `Content-Security-Policy: default-src 'self';
-  frame-ancestors 'none'` (and `form-action 'self'`), and `Cache-Control:
-  no-store` on every page.
+  scripts, styles or fonts (its font comes from the server too).
+  `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`
+  (and `form-action 'self'`), and `Cache-Control: no-store` on every page.
 - A login is a `__Host-ssadmin` cookie (`HttpOnly; Secure; SameSite=Strict`),
   kept in memory: it ends after 30 minutes without a click, after 8 hours in
   all, and when the server restarts. It works only from the address that

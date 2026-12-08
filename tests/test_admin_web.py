@@ -176,6 +176,7 @@ POSTS = ("/admin/logout", "/admin/status/check-update", "/admin/helper",
 def test_every_page_has_the_security_headers(admin):
     browser = admin.browser()
     for path in ("/admin/login", "/admin/style.css", "/admin/app.js",
+                 *secretspace_server.ADMIN_ASSETS, "/admin/fonts/nowhere.ttf",
                  "/admin/nowhere", *PAGES):
         _, headers, _ = browser.get(path)
         assert headers["Cache-Control"] == "no-store", path
@@ -203,10 +204,169 @@ def test_static_files(admin):
     browser = Browser(admin.port)
     status, headers, css = browser.get("/admin/style.css")
     assert status == 200 and headers["Content-Type"].startswith("text/css")
-    assert "prefers-color-scheme: dark" in css
+    # The app's dark look, always (5.1.2): no light variant to fall into.
+    assert "color-scheme:dark" in css and "prefers-color-scheme" not in css
+    assert '@font-face{font-family:"Manrope"' in css
     status, headers, js = browser.get("/admin/app.js")
     assert status == 200 and "javascript" in headers["Content-Type"]
     assert "data-confirm" in js
+
+
+# --- the look: the app's dark theme, its fonts -------------------------------------
+
+#: The dark half of the app's theme.py tokens (SecretSpace-Client-Windows,
+#: sourceFiles/theme.py; DESIGN-LOOK.md), by the custom property that
+#: carries each in ADMIN_CSS. Change them together with the app.
+THEME_DARK = {
+    "--bg": "#15161A",            # BG
+    "--bar": "#1A1C21",           # HEADER_BG
+    "--card": "#1F2127",          # CARD
+    "--hover": "#2A2D36",         # CARD_HOVER
+    "--selected": "#1F3128",      # SELECTED
+    "--input": "#191B20",         # INPUT_BG
+    "--line": "#2E313A",          # BORDER
+    "--fg": "#F0F1F4",            # TEXT
+    "--muted": "#A2A8B3",         # MUTED
+    "--green": "#56E39F",         # GREEN
+    "--green-hover": "#3FCB87",   # GREEN_HOVER
+    "--on-green": "#05230F",      # ON_ACCENT
+    "--danger": "#F2766E",        # DANGER
+    "--danger-hover": "#FF938A",  # DANGER_HOVER
+    "--on-danger": "#2A0603",     # ON_DANGER
+    "--warn": "#F2B955",          # WARN
+}
+
+
+def css_colours():
+    """The custom properties of ADMIN_CSS's :root, {"--bg": "#15161A"}."""
+    root = re.search(r":root\{(.*?)\}", secretspace_server.ADMIN_CSS, re.S).group(1)
+    return dict(re.findall(r"(--[\w-]+):\s*(#[0-9A-Fa-f]{6})", root))
+
+
+def luminance(colour):
+    def channel(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+
+
+def contrast(fg, bg):
+    lighter, darker = sorted((luminance(fg), luminance(bg)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def test_contrast_helper_matches_known_values():
+    assert round(contrast("#000000", "#FFFFFF"), 2) == 21.0
+    assert round(contrast("#777777", "#FFFFFF"), 2) == 4.48
+
+
+def test_the_colours_are_the_apps_dark_theme():
+    assert css_colours() == THEME_DARK
+
+
+def test_every_text_colour_meets_wcag_aa_on_its_surfaces():
+    colours = css_colours()
+    low = []
+    for fg, bg in secretspace_server.ADMIN_CONTRAST:
+        ratio = contrast(colours[fg], colours[bg])
+        if ratio < 4.5:
+            low.append(f"{fg} on {bg}: {ratio:.2f}")
+    assert low == []
+
+
+def test_every_colour_pair_the_css_draws_is_checked():
+    """Each rule that sets a text colour and a background: that pair is in
+    ADMIN_CONTRAST; each text colour is checked on the page and its cards."""
+    css = secretspace_server.ADMIN_CSS
+    checked = set(secretspace_server.ADMIN_CONTRAST)
+    for rule in re.findall(r"\{([^{}]*)\}", css):
+        fg = re.search(r"(?<![-\w])color:var\((--[\w-]+)\)", rule)
+        bg = re.search(r"background:var\((--[\w-]+)\)", rule)
+        if fg and bg and bg.group(1) != "transparent":
+            assert (fg.group(1), bg.group(1)) in checked, rule
+        elif fg:
+            assert (fg.group(1), "--card") in checked, rule
+            assert (fg.group(1), "--bg") in checked, rule
+    # A fill changed on hover keeps its rule's text colour.
+    for fg, fill in (("--fg", "--line"), ("--on-green", "--green-hover"),
+                     ("--on-danger", "--danger-hover")):
+        assert (fg, fill) in checked
+
+
+def test_no_colour_is_typed_outside_the_root():
+    css = secretspace_server.ADMIN_CSS
+    rest = re.sub(r":root\{.*?\}", "", css, count=1, flags=re.S)
+    assert re.findall(r"#[0-9A-Fa-f]{3,8}\b|rgba?\(|hsla?\(", rest) == []
+    used = set(re.findall(r"var\((--[\w-]+)\)", css))
+    assert used <= set(css_colours()), used - set(css_colours())
+
+
+def raw_get(port, path):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+        response = conn.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        conn.close()
+
+
+def test_the_fonts_are_served_from_the_package(admin):
+    folder = os.path.join(os.path.dirname(secretspace_server.__file__),
+                          "admin_assets")
+    # Before any login: the login page uses them too.
+    for path, (name, kind) in secretspace_server.ADMIN_ASSETS.items():
+        status, headers, body = raw_get(admin.port, path)
+        assert status == 200, path
+        assert headers["Content-Type"] == kind
+        with open(os.path.join(folder, name), "rb") as f:
+            assert body == f.read()
+        assert headers["Cache-Control"] == "no-store"
+        assert headers["X-Content-Type-Options"] == "nosniff"
+    for name in ("Manrope-Regular.ttf", "Manrope-Bold.ttf"):
+        assert secretspace_server.ADMIN_ASSETS[f"/admin/fonts/{name}"][1] == "font/ttf"
+        assert raw_get(admin.port, f"/admin/fonts/{name}")[2][:4] == b"\x00\x01\x00\x00"
+        assert f'url("/admin/fonts/{name}")' in secretspace_server.ADMIN_CSS
+    assert "SIL OPEN FONT LICENSE" in raw_get(
+        admin.port, "/admin/fonts/Manrope-OFL.txt")[2].decode("utf-8")
+
+
+@pytest.mark.parametrize("path", [
+    "/admin/fonts/Manrope-Light.ttf", "/admin/fonts/manrope-regular.ttf",
+    "/admin/fonts/", "/admin/fonts", "/admin/fonts/../secretspace_server.py",
+    "/admin/fonts/%2e%2e/version.py", "/admin/fonts/..%2fversion.py",
+    "/admin/fonts/Manrope-Regular.ttf/", "/admin/admin_assets/Manrope-Bold.ttf",
+    "/admin/fonts/secretspace_server.py", "/admin_assets/Manrope-Bold.ttf"])
+def test_unknown_font_names_are_404(admin, path):
+    status, _, body = raw_get(admin.port, path)
+    assert status == 404, path
+    assert b"\x00\x01\x00\x00" not in body and b"import" not in body
+
+
+def test_only_the_listed_files_are_ever_read(monkeypatch):
+    assert secretspace_server.admin_asset("../version.py") is None
+    assert secretspace_server.admin_asset("secretspace_server.py") is None
+    assert secretspace_server.admin_asset("Manrope-Bold.ttf")[:4] == b"\x00\x01\x00\x00"
+
+
+def test_a_missing_font_is_404_and_the_page_still_works(admin, monkeypatch):
+    monkeypatch.setattr(secretspace_server, "ADMIN_ASSET_DIR", "not-there")
+    monkeypatch.setattr(secretspace_server, "_admin_asset_cache", {})
+    assert raw_get(admin.port, "/admin/fonts/Manrope-Bold.ttf")[0] == 404
+    assert raw_get(admin.port, "/admin/login")[0] == 200
+    # The CSS falls back to the system's own sans-serif.
+    assert re.search(r'font:[^;]*"Manrope",[^;]*sans-serif',
+                     secretspace_server.ADMIN_CSS)
+
+
+def test_one_green_button_per_page_at_most(admin, alice):
+    browser = admin.browser()
+    for path in ("/admin/login",) + tuple(p for p in PAGES if p != "/admin/log.csv"):
+        _, _, page = browser.get(path)
+        assert page.count("class=main") <= 1, path
+    _, _, page = Browser(admin.port).get("/admin/login")
+    assert "<button class=main>Log in</button>" in page
 
 
 # --- logging in -------------------------------------------------------------------
