@@ -1114,6 +1114,7 @@ class AccountStore:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             os.replace(os.path.join(self.vaults.root, vault_id),
                        os.path.join(graveyard, f"{vault_id}-{stamp}"))
+        self.admin_labels.forget([vault_id])
 
     # -- members ------------------------------------------------------------
     def _shared(self, vault_id: str) -> dict:
@@ -1430,6 +1431,11 @@ class AccountStore:
         """The web admins (<store>/_v2/admin_web.json)."""
         return AdminUsers(self.root)
 
+    @property
+    def admin_labels(self) -> "AdminLabels":
+        """The admins' labels for vaults (<store>/_v2/admin_labels.json)."""
+        return AdminLabels(self.root, self.vaults.root)
+
     def signup(self):
         """The sign-up code an admin set: {"open", "code"}, or None when none
         was set (then the server's token is the code)."""
@@ -1660,6 +1666,7 @@ class AccountStore:
             os.replace(self._account_path(name),
                        os.path.join(graveyard, f"account-{name.lower()}-{stamp}.json"))
         self._drop_expired_sessions(user_to_end=name)
+        self.admin_labels.forget([v for v in gone if v])
         return {"vaults_deleted": len([v for v in gone if v]),
                 "vaults_left": len(shared) - len(alone)}
 
@@ -2268,6 +2275,10 @@ class Handler(BaseHTTPRequestHandler):
 
 #: The web admins: <store>/_v2/ADMIN_WEB_FILE, a scrypt hash per name.
 ADMIN_WEB_FILE = "admin_web.json"
+#: The admins' own labels for vaults: <store>/_v2/ADMIN_LABELS_FILE. Seen on
+#: the admin page only, never sent to a device.
+ADMIN_LABELS_FILE = "admin_labels.json"
+ADMIN_LABEL_MAX = 40
 #: scrypt for an admin password: a person's password, so a slow hash.
 ADMIN_SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 #: n=2^15, r=8 needs 32 MiB, OpenSSL's default ceiling: give it room.
@@ -2559,6 +2570,95 @@ class AdminUsers:
         ok = admin_password_matches(password if isinstance(password, str)
                                     else "", stored or _dummy_admin_hash[0])
         return ok and stored is not None
+
+
+_admin_labels_lock = threading.Lock()
+#: What a label may not hold: control characters, and the bidi controls that
+#: would turn the text around it.
+_LABEL_REFUSED = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e"
+                            "\u2066-\u2069]")
+
+
+def admin_label_problem(label: str) -> str:
+    """Why ``label`` (already stripped) cannot be a vault's label, or ""."""
+    if len(label) > ADMIN_LABEL_MAX:
+        return (f"A label is at most {ADMIN_LABEL_MAX} characters. "
+                "Nothing was changed.")
+    if _LABEL_REFUSED.search(label):
+        return "A label cannot hold control characters. Nothing was changed."
+    return ""
+
+
+class AdminLabels:
+    """The web admins' labels for vaults, in <store>/_v2/admin_labels.json:
+    {"labels": {vault_id: label}}. A vault's name is sealed on the devices;
+    a label is what an admin types to tell vaults apart on the admin page.
+    It is never sent to a device or through the sync API."""
+
+    def __init__(self, v2_root: str, vaults_root: str):
+        self.path = os.path.join(v2_root, ADMIN_LABELS_FILE)
+        self.vaults_root = vaults_root
+
+    def _load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        labels = data.get("labels") if isinstance(data, dict) else None
+        if not isinstance(labels, dict):
+            return {}
+        return {v: t for v, t in labels.items()
+                if isinstance(v, str) and VAULT_ID.fullmatch(v)
+                and isinstance(t, str) and t.strip() == t and t
+                and not admin_label_problem(t)}
+
+    def _save(self, labels: dict) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        write_atomic(self.path, json.dumps({"labels": labels}, indent=2,
+                                           sort_keys=True).encode("utf-8"))
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    def all(self) -> dict:
+        """vault id -> label."""
+        return self._load()
+
+    def set(self, vault_id, label) -> str:
+        """Give a vault its label, or take it away when ``label`` is empty;
+        returns the label as kept. ValueError says why it was refused."""
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id) \
+                or not os.path.isdir(os.path.join(self.vaults_root, vault_id)):
+            raise ValueError("There is no such vault. Nothing was changed.")
+        label = label.strip() if isinstance(label, str) else ""
+        problem = admin_label_problem(label)
+        if problem:
+            raise ValueError(problem)
+        with _admin_labels_lock:
+            labels = self._load()
+            if label:
+                labels[vault_id] = label
+            elif labels.pop(vault_id, None) is None:
+                return ""
+            self._save(labels)
+        return label
+
+    def forget(self, vault_ids) -> None:
+        """Drop the labels of vaults that are gone. Never raises: it runs
+        after a vault was deleted, which must not turn into an error."""
+        with _admin_labels_lock:
+            labels = self._load()
+            gone = [v for v in vault_ids if v in labels]
+            if not gone:
+                return
+            for vault_id in gone:
+                del labels[vault_id]
+            try:
+                self._save(labels)
+            except OSError:
+                pass
 
 
 # -- sessions and the login limit ---------------------------------------------
@@ -3058,7 +3158,8 @@ font-size:15px;overflow-wrap:anywhere}
 .panel{display:none;flex:1 1 100%;flex-wrap:wrap;align-items:center;gap:14px;
 margin-top:4px;padding:20px 22px;border-radius:14px;background:var(--bg)}
 .hold:has(details.p1[open]) .panel.p1,
-.hold:has(details.p2[open]) .panel.p2{display:flex}
+.hold:has(details.p2[open]) .panel.p2,
+.hold:has(details.p3[open]) .panel.p3{display:flex}
 @supports not selector(:has(a)){.panel{display:flex}}
 .panel>p{flex:1 1 320px;margin:0;font-size:13px;line-height:1.6;
 color:var(--muted)}
@@ -3076,6 +3177,10 @@ background:var(--card);border-radius:18px;padding:28px 30px}
 .top{display:flex;flex-wrap:wrap;align-items:center;
 justify-content:space-between;gap:12px}
 .top code{font-size:14px;color:var(--fg)}
+.name{display:flex;flex-direction:column;gap:4px;min-width:0}
+.name h2{margin:0;overflow-wrap:anywhere}
+.name h2+code{font-size:12px;color:var(--muted)}
+.name .muted{font-size:12px}
 .people{display:flex;align-items:center;gap:14px;min-width:0}
 .faces{display:flex;flex:none}
 .faces .av{width:34px;height:34px;margin-right:-8px;font-size:13px;
@@ -3801,6 +3906,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/admin/accounts/enable": self._post_account,
             "/admin/accounts/delete": self._post_account,
             "/admin/vaults/remove-member": self._post_remove_member,
+            "/admin/vaults/label": self._post_label_vault,
             "/admin/vaults/delete": self._post_delete_vault,
             "/admin/signup/new": self._post_signup,
             "/admin/signup/close": self._post_signup,
@@ -4144,9 +4250,11 @@ class AdminHandler(BaseHTTPRequestHandler):
         # Shared vaults first (what an admin acts on), then the personal.
         vaults = sorted(accounts.admin_vaults(),
                         key=lambda v: v["kind"] == "personal")
+        labels = accounts.admin_labels.all()
         cards = ""
         for v in vaults:
             short = v["id"][:8]
+            label = labels.get(v["id"], "")
             personal = v["kind"] == "personal"
             members = v["members"]
             faces = "".join(f'<span class="av">{_initial(m["username"])}</span>'
@@ -4160,10 +4268,24 @@ class AdminHandler(BaseHTTPRequestHandler):
             else:
                 who = self._who_is_in(members) or "nobody"
                 pq = "PQ" if v["post_quantum"] == "yes" else "not all PQ"
+            labeller = _panel(
+                "<p>Only seen here, on the admin page: the label is not sent "
+                "to anyone's apps. Each app shows the vault's short id "
+                f"(<b>{_e(short)}</b>) in the vault's settings, which is how "
+                "to tell which vault is which. Leave it empty to take the "
+                "label away.</p>" + self._post_form(
+                    session, "/admin/vaults/label",
+                    self._hidden("vault", v["id"]) +
+                    f'<input name="label" value="{_e(label)}" '
+                    f'maxlength="{ADMIN_LABEL_MAX}" autocomplete="off" '
+                    'placeholder="Label, e.g. Family" '
+                    f'aria-label="Label for vault {_e(short)}">',
+                    "Save label"), 3, "/admin/vaults")
             if personal:
-                acts = ('<span class="muted">A personal vault goes with its '
+                acts = (_toggle("Label…", 3) +
+                        '<span class="muted">A personal vault goes with its '
                         "account.</span>")
-                panels = ""
+                panels = labeller
             else:
                 options = "".join(f'<option value="{_e(m["username"])}">'
                                   f'{_e(m["username"])} ({_e(m["role"])})'
@@ -4184,7 +4306,8 @@ class AdminHandler(BaseHTTPRequestHandler):
                     'to delete the vault">', "Delete vault", danger=True,
                     confirm="Delete this vault for every member? It is kept "
                             "in _v2/deleted on the server.")
-                acts = (_toggle("Remove a member…", 1) +
+                acts = (_toggle("Label…", 3) +
+                        _toggle("Remove a member…", 1) +
                         _toggle("Delete vault…", 2, red=True))
                 panels = (
                     _panel("<p>The member no longer gets the vault. Its key "
@@ -4194,10 +4317,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                     _panel(f"<p>Deletes vault <b>{_e(short)}</b> for every "
                            "member. It is kept in <b>_v2/deleted</b> on the "
                            "server. Type its short id to confirm.</p>" +
-                           delete, 2, "/admin/vaults"))
+                           delete, 2, "/admin/vaults") + labeller)
+            code = f'<code title="{_e(v["id"])}">{_e(short)}</code>'
+            name = (f"<h2>{_e(label)}</h2>{code}" if label else
+                    f'{code}<span class="muted">No label</span>')
             cards += (
                 f'<section class="vault hold"><div class="top">'
-                f'<code title="{_e(v["id"])}">{_e(short)}</code>'
+                f'<div class="name">{name}</div>'
                 f'{_chip("Personal") if personal else _chip("Shared", "ok")}'
                 f'</div><div class="people"><div class="faces" '
                 f'aria-hidden="true">{faces}</div><span>{who}</span></div>'
@@ -4212,8 +4338,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                 f'</div><div class="acts">{acts}</div>{panels}</section>')
         shared = sum(1 for v in vaults if v["kind"] != "personal")
         sub = (f"{len(vaults)} vault{'s' if len(vaults) != 1 else ''} · "
-               f"{shared} shared. Names and contents are encrypted, so the "
-               "server shows only who is in each vault.")
+               f"{shared} shared. Names and contents are encrypted: add "
+               "your own label to tell vaults apart (the apps show each "
+               "vault's short id).")
         body = (f'<div class="grid">{cards}</div>' if cards else
                 '<div class="card"><p class="muted">No vaults yet.</p></div>')
         return self._page("Vaults", body, session, "vaults", sub=sub)
@@ -4229,6 +4356,20 @@ class AdminHandler(BaseHTTPRequestHandler):
         return self._done(session, f"{member} is no longer in vault "
                                    f"{vault_id[:8]}. Give the vault a new key "
                                    "from an owner's device.", "/admin/vaults")
+
+    def _post_label_vault(self, session, form, path):
+        vault_id = str(form.get("vault", ""))
+        try:
+            label = self.state.accounts.admin_labels.set(
+                vault_id, str(form.get("label", "")))
+        except ValueError as e:
+            return self._done(session, str(e), "/admin/vaults", True)
+        self._audit(session, "admin_vault_labelled", vault=vault_id,
+                    label=label)
+        return self._done(session, f"Vault {vault_id[:8]} is now labelled "
+                                   f"“{label}”." if label else
+                          f"Vault {vault_id[:8]} has no label now.",
+                          "/admin/vaults")
 
     def _post_delete_vault(self, session, form, path):
         vault_id = str(form.get("vault", ""))
