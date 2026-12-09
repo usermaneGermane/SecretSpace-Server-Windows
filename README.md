@@ -207,25 +207,35 @@ HTTPS on** in the menu).
 | Page | Shows | Does |
 |---|---|---|
 | Status | version, uptime, platform, disk, store size, accounts and vaults, the HTTPS certificate (expiry, SHA-256), the ports, the oldest apps served, whether an update is out (only when you ask) | check for an update, update, restart |
-| Accounts | name, created, last login, vaults, size, disabled, post-quantum keys | disable, enable, delete (refused while it is the only owner of a vault others are in) |
+| Accounts | name, created, last login, vaults, size, disabled, post-quantum keys | find by name, disable, enable, delete (refused while it is the only owner of a vault others are in) |
 | Vaults | id, owners, members and roles, key generation, all post-quantum or not, size, last change — not the name, which is encrypted on the devices | take a member out, delete a vault (kept in `_v2\deleted`) |
-| Sign-up | open or closed, the code | a new code, close sign-up, show the token |
+| Sign-up | open or closed, the code | a new code, copy the code, close (or open) sign-up, show the token |
 | Web admins | names, last login | add, change a password, remove (not yourself) |
-| Log | logins, failed logins, every admin action, recent requests | filter, download as CSV |
+| Log | logins, failed logins, every admin action, recent requests | show everything, logins, failed or admin actions; search by name, address or action; download as CSV |
 | Network & HTTPS | the sync port, the page's port, extra firewall addresses, the certificate | change a port, let an address in or out, make a new certificate (every device then needs the new certificate file) |
 | Backups | the backups in `C:\ProgramData\SecretSpace Server\backups` | make one now, delete old ones |
 
 Taking a member out of a vault does not change the vault's key — the server
 cannot — so an owner should give the vault a new key from a device after it.
 
-**How it looks (5.1.3).** The menu is on the left, its pages in groups
+**How it looks (5.1.4).** The menu is on the left, its pages in groups
 (Overview: Status, Log; People: Accounts, Sign-up, Web admins; Data:
 Vaults, Backups; System: Network & HTTPS), under a card with the server's
 address, state and version; your name and Log out are at its foot. Status
 opens with four tiles (accounts, vaults, free disk, and the time left on
 the HTTPS certificate, red from 30 days before it runs out), then "This
-server" and "Update and restart" side by side. On a phone the menu sits
-on top. Like the SecretSpace apps in their dark look: the
+server" and "Update and restart" side by side. **5.1.4** gives every other
+page the same look: Accounts is a list (initial, name, Active or Disabled,
+vaults, size and last login, post-quantum or classic keys) with a search
+box, Vaults are cards (members and their roles, size, key generation,
+last change), the Log has filter buttons and a search, Network & HTTPS
+shows the ports, the certificate and the firewall sources side by side, and
+Backups opens with three tiles (last backup, how many, space used). What
+deletes or changes something opens a small panel under its row first, with
+the confirmation in it; every page works without JavaScript (the page's
+own small script only adds Copy code and closes a panel without a
+reload). The login page is the lock, the server's name and its address.
+On a phone the menu sits on top. Like the SecretSpace apps in their dark look: the
 same near-black window and cards, the same green for the one main button of
 a page and for the page you are on, red for what deletes or refuses, and the
 apps' typeface, Manrope. Every colour is one of the apps' own (`theme.py`)

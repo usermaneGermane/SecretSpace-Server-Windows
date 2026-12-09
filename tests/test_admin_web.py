@@ -235,6 +235,11 @@ THEME_DARK = {
     "--on-danger": "#2A0603",     # ON_DANGER
     "--warn": "#F2B955",          # WARN
 }
+#: The admin page's own tints (5.1.4), not in the app's theme: each is in
+#: ADMIN_CONTRAST with the text drawn on it.
+ADMIN_ONLY = {
+    "--danger-bg": "#3A2523",     # the Disabled chip, under --danger
+}
 
 
 def css_colours():
@@ -262,7 +267,7 @@ def test_contrast_helper_matches_known_values():
 
 
 def test_the_colours_are_the_apps_dark_theme():
-    assert css_colours() == THEME_DARK
+    assert css_colours() == {**THEME_DARK, **ADMIN_ONLY}
 
 
 def test_every_text_colour_meets_wcag_aa_on_its_surfaces():
@@ -450,8 +455,26 @@ def test_the_login_page_has_no_menu(admin):
     assert status == 200
     assert '<aside' not in page and 'class="side"' not in page
     assert "aria-current" not in page and "/admin/logout" not in page
-    assert '<main class="alone"><p class="brand">SecretSpace Server</p>' \
-        "<h1>Log in</h1>" in page
+    # 5.1.4: the green lock, the server's name, the host it was reached at.
+    assert '<main class="alone"><div class="brand"><div class="mark"><svg' in page
+    assert "<h1>SecretSpace Server</h1>" in page
+    assert f"<p>127.0.0.1:{admin.port} · admin page</p>" in page
+    assert "<title>Log in - SecretSpace Server admin</title>" in page
+
+
+def test_the_login_page_has_no_session_text(admin):
+    page = Browser(admin.port).get("/admin/login")[2]
+    assert "Sessions end" not in page and "30 minutes" not in page
+    assert "8 hours" not in page
+
+
+def test_the_login_page_shows_a_hostile_host_only_escaped(admin):
+    page = Browser(admin.port).request(
+        "GET", "/admin/login", headers={"Host": '<b>"x'})[2]
+    assert "<b>" not in page.split("<body>", 1)[1]
+    assert "<p>&lt;b&gt;&quot;x · admin page</p>" in page
+    assert "<p>this server · admin page</p>" in Browser(admin.port).request(
+        "GET", "/admin/login", headers={"Host": "x" * 101})[2]
 
 
 # --- logging in -------------------------------------------------------------------
@@ -955,7 +978,11 @@ def test_a_helper_that_refuses_or_is_missing(admin):
 def test_the_accounts_page(admin, alice, bob):
     session_for(admin.server, alice)
     _, _, page = admin.browser().get("/admin/accounts")
-    assert "<td>alice</td>" in page and "<td>bob</td>" in page
+    for name in ("alice", "bob"):
+        assert f'<strong>{name} <span class="chip">Active</span></strong>' in page
+    assert '<span class="chip ok">Post-quantum</span>' in page
+    assert "2 accounts · 2 active · 0 disabled" in page
+    assert "last login <time datetime=" in page and "never logged in" in page
     rows = {a["username"]: a for a in admin.accounts.admin_accounts()}
     assert rows["alice"]["pq_keys"] is True
     assert rows["alice"]["last_login"].endswith("Z")
@@ -1118,6 +1145,16 @@ def test_show_the_token_needs_the_password(admin):
 
 # --- Web admins -----------------------------------------------------------------------------
 
+def admin_row(page, name):
+    """The Web admins page's row of ``name`` (and, for the last row, the
+    rest of the page)."""
+    found = [row for row in page.split('<div class="item hold">')[1:]
+             if re.match(r'<span class="av"[^>]*>.</span><div class="info">'
+                         r"<strong>" + re.escape(name) + r"[< ]", row)]
+    assert len(found) == 1, name
+    return found[0]
+
+
 def set_admin(browser, name, new, again=None, password=PASSWORD):
     return browser.post("/admin/admins/set", {
         "name": name, "new": new, "again": new if again is None else again,
@@ -1130,11 +1167,19 @@ def test_add_an_admin(admin):
     assert admin.accounts.admin_users.names() == [ADMIN, OTHER]
     assert admin.last("admin_web_admin_added")["admin"] == OTHER
     page = browser.get("/admin/admins")[2]
-    assert f"<td>{OTHER}</td>" in page
+    assert f"<strong>{OTHER}</strong>" in page
+    assert admin_row(page, OTHER).count("Never logged in") == 1
     assert "scrypt" not in page and "salt" not in page
-    assert Browser(admin.port).login(OTHER, OTHER_PASSWORD)[0] == 303
+    theirs = Browser(admin.port)
+    assert theirs.login(OTHER, OTHER_PASSWORD)[0] == 303
     assert admin.last("admin_login")["by"] == OTHER
-    assert "<td>" + admin.last("admin_login")["at"] in browser.get("/admin/admins")[2]
+    row = admin_row(browser.get("/admin/admins")[2], OTHER)
+    assert "Logged in now from 127.0.0.1" in row
+    theirs.post("/admin/logout")
+    row = admin_row(browser.get("/admin/admins")[2], OTHER)
+    at = admin.last("admin_login")["at"]
+    assert f'Last login <time datetime="{at}" title="{at}">' in row
+    assert "from 127.0.0.1" in row and "password set <time" in row
 
 
 @pytest.mark.parametrize("name, new, again, password, why", [
@@ -1205,16 +1250,70 @@ def test_the_log_page_filters(admin, alice):
     admin.server.request("GET", "/health?secret=1", token=None)
     page = browser.get("/admin/log")[2]
     for event in ("admin_login_failed", "admin_login", "admin_signup_new", "login"):
-        assert f"<td>{event}</td>" in page
+        assert event in log_events(page)
     assert "GET /health" in page and "secret=1" not in page
-    page = browser.get("/admin/log?kind=failed")[2]
-    assert "<td>admin_login_failed</td>" in page and "<td>admin_signup_new</td>" not in page
-    page = browser.get("/admin/log?kind=admin")[2]
-    assert "<td>admin_signup_new</td>" in page and "<td>login</td>" not in page
-    page = browser.get("/admin/log?kind=logins")[2]
-    assert "<td>login</td>" in page and "<td>admin_signup_new</td>" not in page
-    page = browser.get("/admin/log?q=alice")[2]
-    assert "<td>login</td>" in page and "<td>admin_signup_new</td>" not in page
+    events = log_events(browser.get("/admin/log?kind=failed")[2])
+    assert "admin_login_failed" in events and "admin_signup_new" not in events
+    events = log_events(browser.get("/admin/log?kind=admin")[2])
+    assert "admin_signup_new" in events and "login" not in events
+    events = log_events(browser.get("/admin/log?kind=logins")[2])
+    assert "login" in events and "admin_signup_new" not in events
+    events = log_events(browser.get("/admin/log?q=alice")[2])
+    assert "login" in events and "admin_signup_new" not in events
+
+
+def log_events(page):
+    """The events the Log page lists, newest first."""
+    return re.findall(r'<div class="ev" title="([^"]*)">', page)
+
+
+def test_the_log_page_rows(admin, alice):
+    session_for(admin.server, alice)
+    Browser(admin.port).login(ADMIN, "wrong password here")
+    browser = admin.browser()
+    browser.post("/admin/accounts/disable", {"name": "alice"})
+    page = browser.get("/admin/log")[2]
+    rows = dict(re.findall(r'<div class="ev" title="([^"]*)">(.*?)</code></div>',
+                           page))
+    assert rows["admin_login_failed"].startswith("<i class=bad></i><time ")
+    assert rows["admin_disable"].startswith("<i class=ok></i>")
+    assert rows["login"].startswith("<i class=ok></i>")
+    assert rows["account_created"].startswith("<i></i>")       # grey
+    assert (f"<b>{ADMIN}</b> <span class=\"what\">disabled the account alice"
+            "</span>") in rows["admin_disable"]
+    assert "<b>alice</b> <span class=\"what\">logged in</span>" in rows["login"]
+    assert rows["admin_disable"].endswith("<code>127.0.0.1")
+    assert re.search(r">Today \d\d:\d\d</time>", rows["login"])
+
+
+def test_the_log_filter_buttons_and_search(admin, alice):
+    session_for(admin.server, alice)
+    browser = admin.browser()
+    Browser(admin.port).login(ADMIN, "wrong password here")
+    browser.post("/admin/signup/new")
+    page = browser.get("/admin/log?kind=failed&q=")[2]
+    seg = re.search(r'<nav class="seg" aria-label="Show">(.*?)</nav>', page).group(1)
+    assert re.findall(r">([^<]+)</a>", seg) == ["Everything", "Logins", "Failed",
+                                                 "Admin actions"]
+    assert '<a href="/admin/log?kind=failed" class="on" aria-current="true">' \
+        "Failed</a>" in seg and seg.count('class="on"') == 1
+    assert 'name="kind" value="failed"' in page          # the search keeps it
+    # The search finds what a row says, not only its stored fields.
+    assert log_events(browser.get("/admin/log?q=sign-up+code")[2]) == \
+        ["admin_signup_new"]
+    assert "admin_login" in log_events(browser.get("/admin/log?q=127.0.0.1")[2])
+    assert log_events(browser.get("/admin/log?kind=admin&q=alice")[2]) == []
+    # The buttons keep the search, the search box shows it, escaped.
+    page = browser.get("/admin/log?q=" + urllib.parse.quote('<i>"x'))[2]
+    assert "<i>\"x" not in page
+    assert 'value="&lt;i&gt;&quot;x"' in page
+    assert 'href="/admin/log?kind=logins&amp;q=%3Ci%3E%22x"' in page
+    assert log_events(page) == []
+    # An unknown kind is everything; a long search is cut at 64.
+    page = browser.get("/admin/log?kind=nonsense&q=" + "a" * 500)[2]
+    assert '<a href="/admin/log?kind=all&amp;q=' + "a" * 64 + '" class="on"' in page
+    assert "a" * 65 not in page
+    assert 'href="/admin/log.csv?kind=all&amp;q=' + "a" * 64 + '"' in page
 
 
 def test_the_log_as_csv(admin):
@@ -1236,8 +1335,11 @@ def test_the_log_as_csv(admin):
 
 def test_the_network_page(admin):
     page = admin.browser().get("/admin/network")[2]
-    assert "<code>192.168.0.1</code>" in page and "<code>10.20.0.0/24</code>" in page
-    assert f"<dt>Sync port</dt><dd>{admin.server.port}</dd>" in page
+    for source in ("192.168.0.1", "10.20.0.0/24"):
+        assert (f'<details class="src"><summary aria-label="Remove {source}…">'
+                f'{source}<i aria-hidden="true">×</i></summary>') in page
+    assert f"<span>Sync (apps)</span><strong>{admin.server.port}</strong>" in page
+    assert f"<span>Admin page</span><strong>{admin.port}</strong>" in page
     assert "192.168.0.0/16" in page                   # admin_networks
     assert "HTTPS is off." in page
     assert "every device must then be given the new certificate" in page
@@ -1248,7 +1350,7 @@ def test_the_network_page_reads_the_settings_fresh(admin, tmp_path):
     (tmp_path / "sync.env").write_text("SECRETSPACE_HOST=0.0.0.0\n"
                                        "SECRETSPACE_PORT=8787\n", encoding="utf-8")
     page = browser.get("/admin/network")[2]
-    assert "<code>192.168.0.1</code>" not in page
+    assert '<details class="src">' not in page and "192.168.0.1" not in page
     assert "no extra addresses" in page
 
 
@@ -1466,3 +1568,251 @@ def test_certificate_facts(tmp_path):
     assert len(facts["sha256"]) == 64
     assert facts["expires"].endswith("Z")
     assert secretspace_server.certificate_facts(str(tmp_path / "missing")) == {}
+
+
+# --- 5.1.4: every page as lists and cards --------------------------------------
+
+def test_relative_times():
+    now = secretspace_server.datetime(2026, 12, 9, 15, 40, 0,
+                                      tzinfo=secretspace_server.timezone.utc)
+    ago = secretspace_server._ago
+    assert ago("2026-12-09T15:39:30Z", now) == "just now"
+    assert ago("2026-12-09T15:39:00Z", now) == "1 minute ago"
+    assert ago("2026-12-09T15:05:00Z", now) == "35 minutes ago"
+    assert ago("2026-12-09T13:30:00Z", now) == "2 hours ago"
+    assert ago("2026-12-08T23:59:00Z", now) == "yesterday"
+    assert ago("2026-12-03T10:00:00Z", now) == "3 Dec"
+    assert ago("2025-12-03T10:00:00Z", now) == "3 Dec 2025"
+    assert ago("2026-12-20T10:00:00Z", now) == "20 Dec"      # a clock ahead
+    assert ago("", now) == "" and ago("soon", now) == "soon"
+    stamp = secretspace_server._stamp
+    assert stamp("2026-12-09T11:04:12Z", now) == "Today 11:04"
+    assert stamp("2026-12-08T21:17:00Z", now) == "Yesterday 21:17"
+    assert stamp("2026-12-01T18:55:47Z", now) == "1 Dec 18:55"
+    when = secretspace_server._time("2026-12-01T18:55:47Z")
+    assert when.startswith('<time datetime="2026-12-01T18:55:47Z" '
+                           'title="2026-12-01T18:55:47Z">')
+    assert secretspace_server._time("<b>") == "<time>&lt;b&gt;</time>"
+
+
+def test_the_new_tints_meet_wcag_aa():
+    colours = css_colours()
+    checked = set(secretspace_server.ADMIN_CONTRAST)
+    for pair in (("--danger", "--danger-bg"), ("--danger", "--hover"),
+                 ("--danger", "--line"), ("--green", "--hover"),
+                 ("--muted", "--line")):
+        assert pair in checked, pair
+        assert contrast(colours[pair[0]], colours[pair[1]]) >= 4.5, pair
+    for token in ADMIN_ONLY:
+        assert any(bg == token for _, bg in checked), token
+
+
+def find_form(page, action):
+    """The forms posting to ``action``, whole."""
+    return re.findall(r'<form class="[^"]*" method="post" action="'
+                      + re.escape(action) + r'".*?</form>', page, re.S)
+
+
+def panel_of(page, n, after):
+    """The panel ``n`` that follows the text ``after``."""
+    rest = page[page.index(after):]
+    return re.search(r'<div class="panel p%d">(.*?)</div>(?:</div>|</section>|'
+                     r'<div class="panel)' % n, rest, re.S).group(1)
+
+
+def test_accounts_rows_and_the_delete_panel(admin, alice, bob):
+    browser = admin.browser()
+    browser.post("/admin/accounts/disable", {"name": "bob"})
+    page = browser.get("/admin/accounts")[2]
+    assert "2 accounts · 1 active · 1 disabled" in page
+    assert '<strong>bob <span class="chip bad">Disabled</span></strong>' in page
+    assert '<span class="av" aria-hidden="true">A</span>' in page
+    assert "1 vault · " in page and "never logged in" in page
+    # Enable for bob, Disable for alice; Delete... opens a panel with the
+    # real form: its CSRF token, the name to type, the red button.
+    assert find_form(page, "/admin/accounts/enable")[0].count('value="bob"') == 1
+    assert '<summary class="btn red">Delete…</summary>' in page
+    panel = panel_of(page, 1, "<strong>alice ")
+    assert "_v2/deleted" in panel and "only owner" in panel
+    assert f'name="csrf" value="{browser.csrf_token}"' in panel
+    assert '<input name="confirm" required' in panel and 'placeholder="alice"' in panel
+    assert "<button class=danger>Delete alice</button>" in panel
+    assert 'href="/admin/accounts" data-close>Cancel</a>' in panel
+    # What the panel posts works as before.
+    browser.post("/admin/accounts/delete", {"name": "alice", "confirm": "alice"})
+    assert admin.accounts.account("alice") is None
+
+
+def test_find_an_account(admin, alice, bob):
+    browser = admin.browser()
+    page = browser.get("/admin/accounts?q=AL")[2]
+    assert "<strong>alice " in page and "<strong>bob " not in page
+    assert "2 accounts · 2 active · 0 disabled · showing 1 with “AL”" in page
+    assert 'name="q" value="AL" maxlength="64"' in page
+    assert 'href="/admin/accounts?q=AL" data-close>Cancel</a>' in page
+    page = browser.get("/admin/accounts?q=nobody")[2]
+    assert "No account name has “nobody” in it." in page
+    assert "<strong>alice " not in page
+    hostile = '<script>"x'
+    page = browser.get("/admin/accounts?q=" + urllib.parse.quote(hostile))[2]
+    assert "<script>\"x" not in page and "&lt;script&gt;&quot;x" in page
+    page = browser.get("/admin/accounts?q=" + "b" * 300)[2]
+    assert "b" * 65 not in page and 'value="' + "b" * 64 + '"' in page
+    # Without a search: everyone, no "showing".
+    page = browser.get("/admin/accounts")[2]
+    assert "showing" not in page and "<strong>bob " in page
+    assert 'role="search"' in page and 'method="get" action="/admin/accounts"' in page
+
+
+def test_vault_cards_show_members_and_roles(admin, alice, bob):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    put_member(admin.server, sa, view["id"], "bob", "reader")
+    browser = admin.browser()
+    page = browser.get("/admin/vaults")[2]
+    assert "3 vaults · 1 shared. Names and contents are encrypted" in page
+    card = page[page.index(f'<code title="{view["id"]}">{view["id"][:8]}</code>'):]
+    card = card[:card.index("</section>") + len("</section>")]
+    assert '<span class="chip ok">Shared</span>' in card
+    assert '<span class="av">A</span><span class="av">B</span>' in card
+    assert "<span>alice (owner) · bob (reader)</span>" in card
+    assert "<span>Key</span><strong>Gen 0 · PQ</strong>" in card
+    assert "<span>Size</span><strong>" in card and "revision 0" in card
+    remove, delete = panel_of(card, 1, "<div"), panel_of(card, 2, "<div")
+    assert f'name="csrf" value="{browser.csrf_token}"' in remove
+    assert 'action="/admin/vaults/remove-member"' in remove
+    assert '<option value="bob">bob (reader)</option>' in remove
+    assert 'action="/admin/vaults/delete"' in delete
+    assert f'name="csrf" value="{browser.csrf_token}"' in delete
+    assert f'placeholder="{view["id"][:8]}"' in delete
+    # A personal vault: its owner, no actions.
+    personal = admin.accounts.account("bob")["personal_vault"]
+    card = page[page.index(f'<code title="{personal}">'):]
+    card = card[:card.index("</section>")]
+    assert '<span class="chip">Personal</span>' in card and "<span>bob</span>" in card
+    assert "goes with its" in card and "<form" not in card
+
+
+def test_network_panels_hold_the_real_forms(admin):
+    browser = admin.browser()
+    page = browser.get("/admin/network")[2]
+    ports = panel_of(page, 1, "<h2>Ports</h2>")
+    assert ports.count('action="/admin/helper"') == 2
+    assert ports.count('name="password"') == 2
+    assert ports.count(f'name="csrf" value="{browser.csrf_token}"') == 2
+    assert '<summary class="btn">Change a port…</summary>' in page
+    cert = panel_of(page, 1, "<h2>HTTPS certificate</h2>")
+    assert 'value="tls-new"' in cert and 'name="password"' in cert
+    assert "every device must then be given the new certificate" in cert
+    assert '<summary class="btn red">Make a new certificate…</summary>' in page
+    # A source's x opens its own panel: the password is asked again.
+    source = page[page.index('<details class="src"><summary aria-label="Remove '
+                             '192.168.0.1'):]
+    source = source[:source.index("</details>")]
+    assert 'value="firewall-remove"' in source and 'name="password"' in source
+    assert 'name="arg1" value="192.168.0.1"' in source
+    assert f'name="csrf" value="{browser.csrf_token}"' in source
+    assert "<button class=main>Allow</button>" in page
+    assert '<strong class="bad">HTTPS is off</strong>' in page
+
+
+@pytest.mark.parametrize("days, said, look", [
+    (3653, "Valid · 10 years left", "good"), (31, "Valid · 31 days left", "good"),
+    (30, "Expires soon · 30 days left", "bad"),
+    (12, "Expires soon · 12 days left", "bad"), (-2, "Expired", "bad")])
+def test_the_network_certificate_is_red_from_30_days(admin, monkeypatch, days,
+                                                     said, look):
+    fake_certificate(admin, monkeypatch, days)
+    page = admin.browser().get("/admin/network")[2]
+    assert (f'<h2>HTTPS certificate</h2><strong class="{look}">{said}</strong>'
+            in page)
+    assert "<span>SHA-256 (devices pin this)</span><div><code>" + "ab" * 32 in page
+    assert "<code>fake.pem</code>" in page and " UTC</time>" in page
+
+
+def test_sign_up_open_and_closed(admin):
+    browser = admin.browser()
+    page = browser.get("/admin/signup")[2]
+    assert '<span class="state"><i class="dot" aria-hidden="true"></i>Sign-up ' \
+        "is open</span>" in page and "data-copy" not in page
+    assert "<button class=red>Close sign-up</button>" in page
+    browser.post("/admin/signup/new")
+    code = admin.accounts.signup()["code"]
+    page = browser.get("/admin/signup")[2]
+    assert f'<span class="code">{code}</span>' in page
+    # Copy code: only with the script (hidden until app.js shows it).
+    assert f'<button type="button" data-copy="{code}" hidden>Copy code</button>' \
+        in page
+    browser.post("/admin/signup/close")
+    page = browser.get("/admin/signup")[2]
+    assert "Sign-up is closed" in page and '<span class="state off">' in page
+    assert code not in page and "data-copy" not in page
+    assert "Close sign-up" not in page
+    # Open sign-up makes a new code, as New code does.
+    [opener] = [f for f in find_form(page, "/admin/signup/new")
+                if "Open sign-up" in f]
+    assert f'name="csrf" value="{browser.csrf_token}"' in opener
+    browser.post("/admin/signup/new")
+    assert admin.accounts.signup()["open"] is True
+    assert admin.accounts.signup()["code"] != code
+    page = browser.get("/admin/signup")[2]
+    assert "<h2>Server token</h2>" in page and 'name="password"' in page
+
+
+def test_the_script_copies_and_closes_panels(admin):
+    js = Browser(admin.port).get("/admin/app.js")[2]
+    assert "navigator.clipboard.writeText" in js and "button[data-copy]" in js
+    assert "[data-close]" in js and "d.open = false" in js
+
+
+def make_fake_backup(admin, stamp, size):
+    os.makedirs(admin.state.backup_dir, exist_ok=True)
+    name = f"secretspace-backup-{stamp}.tar.gz"
+    with open(os.path.join(admin.state.backup_dir, name), "wb") as f:
+        f.write(b"x" * size)
+    return name
+
+
+def test_backups_tiles(admin):
+    browser = admin.browser()
+    page = browser.get("/admin/backups")[2]
+    assert '<div class="tile"><span>Last backup</span><strong>None yet</strong>' \
+        in page
+    assert "<span>Backups kept</span><strong>0</strong>" in page
+    assert "<span>Space used</span><strong>0 bytes</strong>" in page
+    assert "No backups yet." in page
+    make_fake_backup(admin, "20251201T185547Z", 1000)
+    newest = make_fake_backup(admin, "20251208T214001Z", 2072)
+    page = browser.get("/admin/backups")[2]
+    assert ('<span>Last backup</span><strong><time datetime="2025-12-08T21:40:01Z" '
+            'title="2025-12-08T21:40:01Z">8 Dec 2025 21:40</time></strong>') in page
+    assert "<span>Backups kept</span><strong>2</strong>" in page
+    assert "<span>Space used</span><strong>3.0 KB</strong>" in page
+    assert f"<code>{newest}</code>" in page and '<span class="size">2.0 KB</span>' in page
+    assert page.count("<button class=red>Delete</button>") == 2
+    assert f'data-confirm="Delete {newest}?"' in page
+    assert f"<code>{admin.state.backup_dir}</code> on the server" in page
+    assert page.index("Space used") < page.index(newest) < page.index('class="foot"')
+
+
+def test_the_last_web_admin_cannot_be_removed(admin):
+    browser = admin.browser()
+    page = browser.get("/admin/admins")[2]
+    row = admin_row(page, ADMIN)
+    assert '<span class="chip ok">You</span>' in row
+    assert "<button class=\"red\" disabled" in row
+    assert find_form(page, "/admin/admins/remove") == []
+    browser.post("/admin/admins/remove", {"name": ADMIN, "password": PASSWORD})
+    assert admin.accounts.admin_users.names() == [ADMIN]
+    # With a second admin: its row has Remove... and a panel with the
+    # password field; mine still cannot.
+    admin.accounts.admin_users.set_password(OTHER, OTHER_PASSWORD)
+    page = browser.get("/admin/admins")[2]
+    assert '<summary class="btn red">Remove…</summary>' in admin_row(page, OTHER)
+    [form] = find_form(page, "/admin/admins/remove")
+    assert f'value="{OTHER}"' in form and 'name="password"' in form
+    assert f'name="csrf" value="{browser.csrf_token}"' in form
+    assert "disabled" in admin_row(page, ADMIN).split("</strong>", 1)[1]
+    assert "<button class=main>Save</button>" in page
+    for field in ("name", "new", "again", "password"):
+        assert f'name="{field}" required' in page or f'name="{field}"' in page
