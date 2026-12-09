@@ -166,7 +166,7 @@ PAGES = ("/admin/status", "/admin/accounts", "/admin/vaults", "/admin/signup",
 POSTS = ("/admin/logout", "/admin/status/check-update", "/admin/helper",
          "/admin/accounts/disable", "/admin/accounts/enable",
          "/admin/accounts/delete", "/admin/vaults/remove-member",
-         "/admin/vaults/delete", "/admin/signup/new", "/admin/signup/close",
+         "/admin/vaults/label", "/admin/vaults/delete", "/admin/signup/new", "/admin/signup/close",
          "/admin/signup/token", "/admin/admins/set", "/admin/admins/remove",
          "/admin/backups/make", "/admin/backups/delete")
 
@@ -1114,6 +1114,188 @@ def test_a_personal_vault_is_not_deleted_here(admin, alice):
     assert "There is no such vault." in browser.get("/admin/vaults")[2]
 
 
+# --- Vault labels (5.1.5) --------------------------------------------------------
+
+def vault_card(page, vault_id):
+    """The card of ``vault_id``, whole."""
+    start = page.rindex('<section class="vault hold">', 0,
+                        page.index(f'<code title="{vault_id}">'))
+    return page[start:page.index("</section>", start) + len("</section>")]
+
+
+def test_label_a_vault_set_show_change_and_clear(admin, alice):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    vid, short = view["id"], view["id"][:8]
+    browser = admin.browser()
+    page = browser.get("/admin/vaults")[2]
+    assert "add your own label to tell vaults apart" in page
+    assert "Names and contents are encrypted" in page
+    # No label: the short id is the heading, and a quiet "No label".
+    card = vault_card(page, vid)
+    assert (f'<div class="name"><code title="{vid}">{short}</code>'
+            '<span class="muted">No label</span></div>') in card
+    assert '<summary class="btn">Label…</summary>' in card
+    panel = panel_of(card, 3, "<div")
+    assert 'action="/admin/vaults/label"' in panel
+    assert f'name="csrf" value="{browser.csrf_token}"' in panel
+    assert f'<input type="hidden" name="vault" value="{vid}">' in panel
+    assert ('<input name="label" value="" maxlength="40" autocomplete="off" '
+            f'placeholder="Label, e.g. Family" aria-label="Label for vault '
+            f'{short}">') in panel
+    assert "<button>Save label</button>" in panel
+    assert "not sent to anyone's apps" in panel and short in panel
+    assert 'href="/admin/vaults" data-close>Cancel</a>' in panel
+    # Set: the label is the heading, the short id still beside it.
+    browser.post("/admin/vaults/label", {"vault": vid, "label": "  Family  "})
+    page = browser.get("/admin/vaults")[2]
+    assert "Vault %s is now labelled “Family”." % short in page
+    card = vault_card(page, vid)
+    assert (f'<div class="name"><h2>Family</h2><code title="{vid}">{short}'
+            "</code></div>") in card
+    assert "No label" not in card and 'name="label" value="Family"' in card
+    assert admin.accounts.admin_labels.all() == {vid: "Family"}
+    event = admin.last("admin_vault_labelled")
+    assert event["vault"] == vid and event["label"] == "Family"
+    assert event["by"] == ADMIN
+    # Change it.
+    browser.post("/admin/vaults/label", {"vault": vid, "label": "Work"})
+    card = vault_card(browser.get("/admin/vaults")[2], vid)
+    assert "<h2>Work</h2>" in card and "<h2>Family" not in card
+    # Exactly 40 is fine.
+    browser.post("/admin/vaults/label", {"vault": vid, "label": "x" * 40})
+    assert admin.accounts.admin_labels.all() == {vid: "x" * 40}
+    # Clear it: an empty label takes the entry away.
+    browser.post("/admin/vaults/label", {"vault": vid, "label": "   "})
+    page = browser.get("/admin/vaults")[2]
+    assert f"Vault {short} has no label now." in page
+    assert '<span class="muted">No label</span>' in vault_card(page, vid)
+    assert admin.accounts.admin_labels.all() == {}
+    with open(os.path.join(admin.accounts.root, "admin_labels.json"),
+              encoding="utf-8") as f:
+        assert json.load(f) == {"labels": {}}
+    assert admin.last("admin_vault_labelled")["label"] == ""
+
+
+def test_a_personal_vault_can_have_a_label(admin, alice):
+    personal = admin.accounts.account("alice")["personal_vault"]
+    browser = admin.browser()
+    browser.post("/admin/vaults/label", {"vault": personal, "label": "Alice's"})
+    card = vault_card(browser.get("/admin/vaults")[2], personal)
+    assert "<h2>Alice&#x27;s</h2>" in card
+    assert '<span class="chip">Personal</span>' in card
+    # Deleting the account takes its personal vault's label with it.
+    browser.post("/admin/accounts/delete", {"name": "alice", "confirm": "alice"})
+    assert admin.accounts.account("alice") is None
+    assert admin.accounts.admin_labels.all() == {}
+
+
+def test_label_refusals(admin, alice):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    vid = view["id"]
+    browser = admin.browser()
+    browser.post("/admin/vaults/label", {"vault": vid, "label": "Kept"})
+    for form, why in (
+            ({"vault": vid, "label": "y" * 41}, "at most 40 characters"),
+            ({"vault": vid, "label": "a\x07b"}, "control characters"),
+            ({"vault": vid, "label": "a\nb"}, "control characters"),
+            ({"vault": vid, "label": "a\u202eb"}, "control characters"),
+            ({"vault": "../x", "label": "Bad"}, "There is no such vault."),
+            ({"vault": "0" * 32, "label": "Bad"}, "There is no such vault."),
+            ({"vault": vid.upper(), "label": "Bad"}, "There is no such vault."),
+            ({"label": "Bad"}, "There is no such vault.")):
+        browser.post("/admin/vaults/label", form)
+        page = browser.get("/admin/vaults")[2]
+        assert why in page and "Nothing was changed." in page, form
+    assert admin.accounts.admin_labels.all() == {vid: "Kept"}
+    assert not os.path.exists(os.path.join(admin.accounts.vaults.root, "0" * 32))
+    events = [e for e in admin.events() if e["event"] == "admin_vault_labelled"]
+    assert len(events) == 1
+
+
+def test_label_needs_the_csrf_token_and_origin(admin, alice):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    browser = admin.browser()
+    browser.get("/admin/vaults")
+    form = {"vault": view["id"], "label": "Forged"}
+    status, _, text = browser.post("/admin/vaults/label", form, csrf=False)
+    assert status == 403 and "security token" in text
+    status, _, text = browser.post("/admin/vaults/label",
+                                   dict(form, csrf="forged"), csrf=False)
+    assert status == 403 and "security token" in text
+    for origin in (False, "https://evil.example"):
+        status, _, text = browser.post("/admin/vaults/label", form,
+                                       origin=origin)
+        assert status == 403 and "Origin" in text
+    # Not logged in at all.
+    status, _, _ = admin.browser(login=False).post(
+        "/admin/vaults/label", dict(form, csrf="x"), csrf=False)
+    assert status == 403
+    assert admin.accounts.admin_labels.all() == {}
+    assert admin.last("admin_vault_labelled") is None
+
+
+def test_a_label_is_escaped(admin, alice):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    hostile = '<script>"&\'x'
+    browser = admin.browser()
+    browser.post("/admin/vaults/label", {"vault": view["id"], "label": hostile})
+    assert admin.accounts.admin_labels.all() == {view["id"]: hostile}
+    page = browser.get("/admin/vaults")[2]
+    assert "<script>" not in page.replace(
+        '<script src="/admin/app.js" defer></script>', "")
+    assert "<h2>&lt;script&gt;&quot;&amp;&#x27;x</h2>" in page
+    assert 'value="&lt;script&gt;&quot;&amp;&#x27;x"' in page
+
+
+def test_deleting_a_vault_drops_its_label(admin, alice):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    other, _ = made(admin.server, sa)
+    browser = admin.browser()
+    browser.post("/admin/vaults/label", {"vault": view["id"], "label": "Gone"})
+    browser.post("/admin/vaults/label", {"vault": other["id"], "label": "Stays"})
+    browser.post("/admin/vaults/delete", {"vault": view["id"],
+                                          "confirm": view["id"][:8]})
+    assert admin.last("admin_vault_deleted")["vault"] == view["id"]
+    assert admin.accounts.admin_labels.all() == {other["id"]: "Stays"}
+    # A vault an owner deletes from a device loses its label too.
+    assert admin.server.request("DELETE", f"/v2/vaults/{other['id']}",
+                                token=sa)[0] == 200
+    assert admin.accounts.admin_labels.all() == {}
+
+
+def test_a_label_never_reaches_the_sync_api(admin, alice, bob):
+    sa = session_for(admin.server, alice)
+    view, _ = made(admin.server, sa)
+    put_member(admin.server, sa, view["id"], "bob", "reader")
+    personal = admin.accounts.account("alice")["personal_vault"]
+    marker = "AdminOnlyMarker42"
+    browser = admin.browser()
+    browser.post("/admin/vaults/label", {"vault": view["id"], "label": marker})
+    browser.post("/admin/vaults/label", {"vault": personal,
+                                         "label": marker + "p"})
+    assert len(admin.accounts.admin_labels.all()) == 2
+    sb = session_for(admin.server, bob)
+    for token, path in ((sa, "/v2/me"), (sb, "/v2/me"),
+                        (sa, f"/v2/vaults/{view['id']}"),
+                        (sb, f"/v2/vaults/{view['id']}"),
+                        (sa, f"/v2/vaults/{personal}"),
+                        (sa, f"/v2/vaults/{view['id']}/members"),
+                        (sa, f"/v2/vaults/{view['id']}/log")):
+        status, headers, body = admin.server.request("GET", path, token=token)
+        assert status == 200, path
+        assert marker not in json.dumps(body), path
+        assert marker not in str(headers), path
+    # Not in the vault's own log, which its members can read: the event is
+    # in the server's log only.
+    lines = admin.accounts.audit_lines(view["id"])["lines"]
+    assert marker not in json.dumps(lines)
+
+
 # --- Sign-up ---------------------------------------------------------------------------
 
 def test_sign_up_new_code_and_close(admin):
@@ -1690,7 +1872,10 @@ def test_vault_cards_show_members_and_roles(admin, alice, bob):
     card = page[page.index(f'<code title="{personal}">'):]
     card = card[:card.index("</section>")]
     assert '<span class="chip">Personal</span>' in card and "<span>bob</span>" in card
-    assert "goes with its" in card and "<form" not in card
+    assert "goes with its" in card
+    assert [re.search(r'action="([^"]+)"', f).group(1)
+            for f in re.findall(r"<form.*?</form>", card, re.S)] == \
+        ["/admin/vaults/label"]
 
 
 def test_network_panels_hold_the_real_forms(admin):

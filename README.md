@@ -208,7 +208,7 @@ HTTPS on** in the menu).
 |---|---|---|
 | Status | version, uptime, platform, disk, store size, accounts and vaults, the HTTPS certificate (expiry, SHA-256), the ports, the oldest apps served, whether an update is out (only when you ask) | check for an update, update, restart |
 | Accounts | name, created, last login, vaults, size, disabled, post-quantum keys | find by name, disable, enable, delete (refused while it is the only owner of a vault others are in) |
-| Vaults | id, owners, members and roles, key generation, all post-quantum or not, size, last change — not the name, which is encrypted on the devices | take a member out, delete a vault (kept in `_v2\deleted`) |
+| Vaults | your own label for it, its short id, owners, members and roles, key generation, all post-quantum or not, size, last change — not the name, which is encrypted on the devices | label it, take a member out, delete a vault (kept in `_v2\deleted`) |
 | Sign-up | open or closed, the code | a new code, copy the code, close (or open) sign-up, show the token |
 | Web admins | names, last login | add, change a password, remove (not yourself) |
 | Log | logins, failed logins, every admin action, recent requests | show everything, logins, failed or admin actions; search by name, address or action; download as CSV |
@@ -217,6 +217,16 @@ HTTPS on** in the menu).
 
 Taking a member out of a vault does not change the vault's key — the server
 cannot — so an owner should give the vault a new key from a device after it.
+
+**Vault labels (5.1.5).** A vault's name is encrypted on the devices, so the
+page cannot show it. Instead, *Label…* on a vault's card lets a web admin
+give it a label of their own (for example "Family"), up to 40 characters,
+which becomes the card's heading; the vault's short id stays beside it. To
+tell which vault is which, compare that short id with the one each app shows
+in the vault's settings. A label is kept in `_v2\admin_labels.json`, is
+seen only on the admin page and in its log, and is never sent to the apps or
+through the sync API. Saving an empty label takes it away; a deleted vault
+loses its label.
 
 **How it looks (5.1.4).** The menu is on the left, its pages in groups
 (Overview: Status, Log; People: Accounts, Sign-up, Web admins; Data:
