@@ -218,7 +218,14 @@ HTTPS on** in the menu).
 Taking a member out of a vault does not change the vault's key — the server
 cannot — so an owner should give the vault a new key from a device after it.
 
-**How it looks (5.1.2).** Like the SecretSpace apps in their dark look: the
+**How it looks (5.1.3).** The menu is on the left, its pages in groups
+(Overview: Status, Log; People: Accounts, Sign-up, Web admins; Data:
+Vaults, Backups; System: Network & HTTPS), under a card with the server's
+address, state and version; your name and Log out are at its foot. Status
+opens with four tiles (accounts, vaults, free disk, and the time left on
+the HTTPS certificate, red from 30 days before it runs out), then "This
+server" and "Update and restart" side by side. On a phone the menu sits
+on top. Like the SecretSpace apps in their dark look: the
 same near-black window and cards, the same green for the one main button of
 a page and for the page you are on, red for what deletes or refuses, and the
 apps' typeface, Manrope. Every colour is one of the apps' own (`theme.py`)

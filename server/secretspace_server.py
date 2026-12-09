@@ -2875,7 +2875,7 @@ font-display:swap;src:url("/admin/fonts/Manrope-Regular.ttf") format("truetype")
 font-display:swap;src:url("/admin/fonts/Manrope-Bold.ttf") format("truetype")}
 :root{color-scheme:dark;
 --bg:#15161A;           /* theme.BG, the window */
---bar:#1A1C21;          /* theme.HEADER_BG, the top bar */
+--bar:#1A1C21;          /* theme.HEADER_BG, the menu on the left */
 --card:#1F2127;         /* theme.CARD */
 --hover:#2A2D36;        /* theme.CARD_HOVER, also a quiet button */
 --selected:#1F3128;     /* theme.SELECTED, the page you are on; success */
@@ -2893,37 +2893,70 @@ font-display:swap;src:url("/admin/fonts/Manrope-Bold.ttf") format("truetype")}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
 font:14px/1.5 "Manrope","Segoe UI","DejaVu Sans",system-ui,sans-serif}
-header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;
-padding:12px 24px;background:var(--bar)}
-header strong{font-size:19px;margin-right:8px}
-nav{display:flex;flex-wrap:wrap;gap:4px}
-nav a{color:var(--fg);text-decoration:none;font-size:13px;font-weight:700;
-padding:8px 12px;border-radius:10px}
-nav a:hover{background:var(--hover)}
-nav a.on{background:var(--selected);color:var(--green)}
-header form{margin-left:auto}
-main{max-width:1120px;margin:0 auto;padding:24px}
-main:has(.login){max-width:468px;padding-top:40px}
-h1{font-size:26px;line-height:1.25;margin:8px 0 24px}
-h2{font-size:15px;margin:0 0 12px}
+body.app{display:flex;min-height:100vh}
+.side{flex:none;width:288px;background:var(--bar)}
+.side-in{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;
+flex-direction:column;padding:36px 24px}
+.server{background:var(--card);border-radius:16px;padding:18px;
+margin:0 0 32px}
+.server strong{display:block;font-size:16px;line-height:1.3}
+.server span{display:block;margin-top:4px;font-size:13px;color:var(--muted);
+overflow-wrap:anywhere}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;
+margin:0 8px 1px 0;background:var(--green)}
+.side nav{display:flex;flex-direction:column;gap:32px}
+.group{display:flex;flex-direction:column;gap:6px}
+.group p{margin:0 0 2px 14px;font-size:11px;font-weight:700;
+letter-spacing:1.2px;text-transform:uppercase;color:var(--muted)}
+.group a{display:block;color:var(--muted);text-decoration:none;font-size:14px;
+font-weight:600;padding:11px 14px;border-radius:10px}
+.group a:hover{color:var(--fg);background:var(--card)}
+.group a.on,.group a.on:hover{color:var(--green);background:var(--selected)}
+.who{margin-top:auto;padding:32px 14px 0;font-size:13px;color:var(--muted)}
+.who span{display:block;overflow-wrap:anywhere}
+button.link{color:var(--green);background:transparent;padding:0;
+min-height:0;font-size:13px}
+button.link:hover{background:transparent;text-decoration:underline}
+main{flex:1;min-width:0;max-width:1184px;padding:64px 72px}
+.head{display:flex;flex-wrap:wrap;align-items:flex-end;
+justify-content:space-between;gap:16px 24px;margin:0 0 32px}
+.head form{margin:0}
+.over{margin:0 0 4px;font-size:13px;font-weight:700;color:var(--muted)}
+h1{font-size:34px;line-height:1.2;letter-spacing:-0.5px;margin:0}
+h2{font-size:17px;line-height:1.3;margin:0 0 16px}
 p{margin:0 0 12px}
 a{color:var(--green)}
-.card{background:var(--card);border-radius:16px;padding:20px 24px;
-margin:0 0 16px}
+.card{background:var(--card);border-radius:18px;padding:32px 34px;
+margin:0 0 20px;min-width:0}
 .card>:last-child{margin-bottom:0}
 .scroll{overflow-x:auto}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;
+margin:0 0 20px}
+.tile{background:var(--card);border-radius:18px;padding:26px;min-width:0}
+.tile span,.tile small{display:block;font-size:13px;color:var(--muted)}
+.tile strong{display:block;font-size:32px;line-height:1.25;margin:6px 0 2px;
+overflow-wrap:anywhere}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;
+align-items:start}
+.pair>.card{margin:0}
 table{border-collapse:collapse;width:100%}
-th,td{text-align:left;padding:12px;border-bottom:1px solid var(--line);
+th,td{text-align:left;padding:16px 12px;border-bottom:1px solid var(--line);
 vertical-align:top}
+th:first-child,td:first-child{padding-left:0}
+th:last-child,td:last-child{padding-right:0}
 tr:last-child td{border-bottom:0}
 th{color:var(--muted);font-size:12px;font-weight:700;white-space:nowrap;
 padding-top:0}
-td form.row{margin:0 0 8px}
+td form.row{margin:0 0 8px;flex-wrap:nowrap}
 td form.row:last-child{margin:0}
-dl{display:grid;grid-template-columns:max-content 1fr;gap:8px 24px;
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:10px 24px;
 margin:0 0 16px}
 dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
-.flash{padding:12px 16px;border-radius:12px;margin:0 0 16px;
+code.hash{font-size:12px;overflow-wrap:anywhere;word-break:break-all}
+.nw{white-space:nowrap}
+.card>form.row:first-child{margin-bottom:20px}
+form.row input:not([size]){flex:1 1 200px;min-width:0;max-width:320px}
+.flash{padding:12px 16px;border-radius:12px;margin:0 0 20px;
 background:var(--selected);color:var(--fg);border:1px solid var(--green);
 white-space:pre-wrap;overflow-wrap:anywhere}
 .flash.error{background:var(--card);color:var(--danger);
@@ -2944,7 +2977,7 @@ input::placeholder{color:var(--muted);opacity:1}
 input:focus,select:focus{border-color:var(--green)}
 button{font:inherit;font-size:13px;font-weight:700;cursor:pointer;
 color:var(--fg);background:var(--hover);border:0;border-radius:10px;
-padding:8px 16px;min-height:40px}
+padding:8px 16px;min-height:40px;white-space:nowrap}
 button:hover{background:var(--line)}
 button.main{color:var(--on-green);background:var(--green)}
 button.main:hover{background:var(--green-hover)}
@@ -2953,13 +2986,46 @@ button.danger:hover{background:var(--danger-hover)}
 button.plain{color:var(--fg);background:transparent;border:1px solid var(--line)}
 button.plain:hover{background:var(--hover)}
 :focus-visible{outline:2px solid var(--green);outline-offset:2px}
-.login{border-radius:24px;padding:28px}
+main.alone{max-width:500px;margin:0 auto;padding:72px 16px}
+.brand{font-size:16px;font-weight:700;margin:0 0 4px}
+main.alone h1{margin:0 0 24px}
+.login{border-radius:24px;padding:40px}
 .login label{display:block;margin:16px 0 4px;font-size:12px;font-weight:700;
 color:var(--muted)}
 .login form>label:first-of-type{margin-top:0}
 .login input{width:100%}
-.login form+p{margin-top:16px}
-.login button{margin-top:24px;width:100%;min-height:48px;font-size:14px}
+.login form+p{margin-top:20px}
+.login button{margin-top:28px;width:100%;min-height:48px;font-size:14px}
+@media (max-height:820px) and (min-width:901px){
+.side-in{padding:24px}
+.server{margin:0 0 20px}
+.side nav{gap:16px}
+.group{gap:2px}
+.group a{padding:8px 14px}
+.who{padding-top:20px}
+}
+@media (max-width:1280px){
+main{padding:48px 40px}
+.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pair{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:900px){
+body.app{flex-direction:column}
+.side{width:auto}
+.side-in{height:auto;position:static;overflow:visible;padding:20px}
+.server{margin:0 0 20px}
+.side nav{flex-direction:row;flex-wrap:wrap;gap:12px 20px}
+.group{flex-direction:row;flex-wrap:wrap;align-items:center;gap:4px}
+.group p{flex-basis:100%;margin:0 0 2px 10px}
+.group a{padding:8px 10px}
+.who{margin-top:16px;padding:16px 10px 0;display:flex;flex-wrap:wrap;
+gap:4px 16px;align-items:center}
+main{padding:24px}
+.card{padding:24px 20px}
+.tile{padding:20px}
+.tile strong{font-size:26px}
+h1{font-size:28px}
+}
 """
 
 #: Each text colour of ADMIN_CSS on each surface it is drawn on, as
@@ -3021,10 +3087,17 @@ document.addEventListener("submit", function (event) {
 });
 """
 
-ADMIN_NAV = (("status", "Status"), ("accounts", "Accounts"),
-             ("vaults", "Vaults"), ("signup", "Sign-up"),
-             ("admins", "Web admins"), ("log", "Log"),
-             ("network", "Network & HTTPS"), ("backups", "Backups"))
+#: The menu on the left (5.1.3): its groups, and the pages in each.
+ADMIN_GROUPS = (
+    ("Overview", (("status", "Status"), ("log", "Log"))),
+    ("People", (("accounts", "Accounts"), ("signup", "Sign-up"),
+                ("admins", "Web admins"))),
+    ("Data", (("vaults", "Vaults"), ("backups", "Backups"))),
+    ("System", (("network", "Network & HTTPS"),)))
+ADMIN_NAV = tuple(page for _, pages in ADMIN_GROUPS for page in pages)
+#: The group each page is in, for the small line above its title.
+ADMIN_GROUP_OF = {key: group for group, pages in ADMIN_GROUPS
+                  for key, _ in pages}
 
 
 def _e(value) -> str:
@@ -3038,6 +3111,31 @@ def _size(n) -> str:
             return f"{int(n)} bytes" if unit == "bytes" else f"{n:.1f} {unit}"
         n /= 1024
     return ""
+
+
+def _time_left(seconds) -> str:
+    """How long until a date, roughly: "10 years", "8 months", "12 days"."""
+    if seconds <= 0:
+        return "expired"
+    if seconds < 86400:
+        return "less than a day"
+    days = -int(-seconds // 86400)  # a part of a day is a day still to go
+    if days >= 365:
+        years = days // 365
+        return f"{years} year{'s' if years != 1 else ''}"
+    if days >= 60:
+        return f"{days // 30} months"
+    return f"{days} day{'s' if days != 1 else ''}"
+
+
+def _when(text) -> str:
+    """A stored time ("2026-12-09T13:53:40Z") for a table cell, escaped:
+    it may break between the date and the time, never inside either."""
+    text = str(text)
+    if re.fullmatch(r"\d{4}-\d\d-\d\dT\S+", text):
+        return (f'<span class="nw">{_e(text[:10])}</span><wbr>'
+                f'<span class="nw">{_e(text[10:])}</span>')
+    return _e(text)
 
 
 def _duration(seconds) -> str:
@@ -3213,34 +3311,66 @@ class AdminHandler(BaseHTTPRequestHandler):
                                   **details)
 
     # -- the shell of every page --------------------------------------------
-    def _page(self, title: str, body: str, session=None, active: str = "",
-              status: int = 200, headers=()) -> None:
-        top = ""
-        if session is not None:
+    def _shown_host(self) -> str:
+        """The address the browser used, to show in the menu and nowhere
+        else: the Host header (443 left out), or "this server" when it is
+        missing or too long. Always escaped where it is used."""
+        host = self.headers.get("Host", "").strip()
+        if host.endswith(":443"):
+            host = host[:-4]
+        return host if 0 < len(host) <= 100 else "this server"
+
+    def _menu(self, session, active: str) -> str:
+        """The menu on the left: the server, the pages in their groups, who
+        is logged in and Log out."""
+        groups = ""
+        for group, pages in ADMIN_GROUPS:
             links = "".join(
-                f'<a href="/admin/{key}"{" class=on" if key == active else ""}>'
-                f"{_e(label)}</a>" for key, label in ADMIN_NAV)
-            top = (f"<nav>{links}</nav>"
-                   f'<form method="post" action="/admin/logout">'
-                   f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
-                   f'<button class="plain">Log out {_e(session["name"])}</button>'
-                   "</form>")
+                f'<a href="/admin/{key}" class="on" aria-current="page">'
+                f"{_e(label)}</a>" if key == active else
+                f'<a href="/admin/{key}">{_e(label)}</a>'
+                for key, label in pages)
+            groups += f'<div class="group"><p>{_e(group)}</p>{links}</div>'
+        return (
+            '<aside class="side"><div class="side-in"><div class="server">'
+            "<strong>SecretSpace Server</strong>"
+            '<span><i class="dot" aria-hidden="true"></i>'
+            f"{_e(self._shown_host())} · running · {_e(SERVER_VERSION or '?')}"
+            "</span></div>"
+            f'<nav aria-label="Admin pages">{groups}</nav>'
+            f'<div class="who"><span>{_e(session["name"])}</span>'
+            '<form method="post" action="/admin/logout">'
+            f'<input type="hidden" name="csrf" value="{_e(session["csrf"])}">'
+            '<button class="link">Log out</button></form></div></div></aside>')
+
+    def _page(self, title: str, body: str, session=None, active: str = "",
+              status: int = 200, headers=(), action: str = "") -> None:
+        """A page: the menu on the left and the content beside it, whose
+        header holds the page's one main action when it is a lone button
+        (``action``). Without a session (the login page): no menu."""
         flash = ""
         if session is not None:
             for kind, text in session["flash"]:
                 flash += (f'<div class="flash{" error" if kind == "error" else ""}"'
                           f' role="status">{_e(text)}</div>')
             session["flash"] = []
+        if session is not None:
+            group = ADMIN_GROUP_OF.get(active, "")
+            over = f'<p class="over">{_e(group)}</p>' if group else ""
+            shell = (f'<body class="app">{self._menu(session, active)}<main>'
+                     f'<div class="head"><div>{over}<h1>{_e(title)}</h1></div>'
+                     f"{action}</div>{flash}{body}</main></body>")
+        else:
+            shell = ('<body><main class="alone"><p class="brand">SecretSpace '
+                     f"Server</p><h1>{_e(title)}</h1>{body}</main></body>")
         self._html(status, (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, "
             "initial-scale=1\">"
             f"<title>{_e(title)} - SecretSpace Server admin</title>"
             "<link rel=\"stylesheet\" href=\"/admin/style.css\">"
-            "<script src=\"/admin/app.js\" defer></script></head><body>"
-            f"<header><strong>SecretSpace Server</strong>{top}</header>"
-            f"<main><h1>{_e(title)}</h1>{flash}{body}</main></body></html>"),
-            headers)
+            "<script src=\"/admin/app.js\" defer></script></head>"
+            f"{shell}</html>"), headers)
 
     def _post_form(self, session, action: str, inner: str, button: str,
                    confirm: str = "", danger: bool = False,
@@ -3429,16 +3559,25 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             usage = shutil.disk_usage(accounts.root if os.path.isdir(accounts.root)
                                       else sync.store.root)
-            disk = f"{_size(usage.free)} free of {_size(usage.total)}"
+            disk, disk_of = _size(usage.free), f"free of {_size(usage.total)}"
         except OSError:
-            disk = "not known"
+            disk, disk_of = "not known", ""
         cert = getattr(sync, "tls_cert", None)
+        facts = certificate_facts(cert) if cert else {}
         if cert:
-            facts = certificate_facts(cert)
-            https = (f"on; expires {_e(facts.get('expires', '?'))}<br>"
-                     f"SHA-256 <code>{_e(facts.get('sha256', '?'))}</code>")
+            https = f"on; expires {_e(facts.get('expires', '?'))}"
+            left = facts.get("expires_at")
+            if left is None:
+                cert_tile, cert_look, cert_note = "?", "", "expiry not known"
+            else:
+                left -= time.time()
+                cert_tile = _time_left(left)
+                # Red from 30 days before it runs out: time to make a new one.
+                cert_look = "good" if left > 30 * 86400 else "bad"
+                cert_note = ("until " if left > 0 else "on ") +                     _e(facts.get("expires", "?")[:10])
         else:
             https = "off"
+            cert_tile, cert_look, cert_note = "off", "", "HTTPS is off"
         started = getattr(sync, "started", None)
         running = _e(getattr(sync, "started_at", "") or "?")
         if started:
@@ -3454,28 +3593,39 @@ class AdminHandler(BaseHTTPRequestHandler):
         else:
             latest = (f"<span class=good>up to date</span> (newest "
                       f"{_e(update['version'])}, checked {_e(update['at'])})")
+
+        def tile(label, value, note="", look=""):
+            klass = f' class="{look}"' if look else ""
+            return (f'<div class="tile"><span>{_e(label)}</span>'
+                    f"<strong{klass}>{_e(value)}</strong>"
+                    f"<small>{note or '&nbsp;'}</small></div>")
+        body = ('<div class="tiles">' +
+                tile("Accounts", len(accounts.usernames())) +
+                tile("Vaults", accounts.vault_count()) +
+                tile("Disk free", disk, _e(disk_of)) +
+                tile("Certificate", cert_tile, cert_note, cert_look) + "</div>")
         rows = [
             ("Version", _e(SERVER_VERSION or "?")),
             ("Running since", running),
             ("Platform", _e(f"{platform.platform(terse=True)} · Python "
                             f"{platform.python_version()}")),
-            ("Disk", _e(disk)),
-            ("Store", _e(f"{_size(accounts.store_bytes())} in "
-                         f"{os.path.dirname(accounts.root)}")),
-            ("Accounts", _e(len(accounts.usernames()))),
-            ("Vaults", _e(accounts.vault_count())),
-            ("HTTPS", https),
             ("Ports", _e(f"sync {sync.server_address[1]}, admin page "
                          f"{state.port}")),
             ("Oldest apps served", _e(", ".join(
                 f"{k} {v}" for k, v in sorted(MIN_CLIENT.items())))),
-            ("Update", latest)]
-        body = '<div class="card"><dl>' + "".join(
-            f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows) + \
-            "</dl></div>"
-        body += '<div class="card"><h2>Update and restart</h2>'
-        body += self._post_form(session, "/admin/status/check-update", "",
-                                "Check for update", main=True)
+            ("Store", _e(f"{_size(accounts.store_bytes())} in "
+                         f"{os.path.dirname(accounts.root)}")),
+            ("HTTPS", https)]
+        if cert:
+            rows.append(("Certificate SHA-256", '<code class="hash">' +
+                         _e(facts.get("sha256", "?")) + "</code>"))
+        body += ('<div class="pair"><div class="card"><h2>This server</h2><dl>' +
+                 "".join(f"<dt>{label}</dt><dd>{value}</dd>"
+                         for label, value in rows) + "</dl></div>")
+        body += ('<div class="card"><h2>Update and restart</h2>'
+                 "<p class=muted>Both run as root through the admin helper, and "
+                 "ask for your password again.</p>"
+                 f"<p>Update: {latest}</p>")
         body += self._post_form(
             session, "/admin/helper",
             self._hidden("action", "update") + self._password_field(),
@@ -3486,10 +3636,10 @@ class AdminHandler(BaseHTTPRequestHandler):
             session, "/admin/helper",
             self._hidden("action", "restart") + self._password_field(),
             "Restart the server", confirm="Restart the server now?")
-        body += ("<p class=muted>The update and the restart run as root "
-                 "through the admin helper; the page asks for your password "
-                 "again for each.</p></div>")
-        return self._page("Status", body, session, "status")
+        body += "</div></div>"
+        check = self._post_form(session, "/admin/status/check-update", "",
+                                "Check for update", main=True, klass="act")
+        return self._page("Status", body, session, "status", action=check)
 
     def _post_check_update(self, session, form, path):
         state = self.state
@@ -3552,9 +3702,10 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "Delete", danger=True,
                 confirm=f"Delete the account {name}, its personal vault and "
                         "its place in every shared vault?")
-            rows += (f"<tr><td>{_e(name)}</td><td>{_e(a['created_at'])}</td>"
-                     f"<td>{_e(a['last_login'] or '-')}</td>"
-                     f"<td>{_e(a['vaults'])}</td><td>{_e(_size(a['bytes']))}</td>"
+            rows += (f"<tr><td>{_e(name)}</td><td>{_when(a['created_at'])}</td>"
+                     f"<td>{_when(a['last_login'] or '-')}</td>"
+                     f"<td>{_e(a['vaults'])}</td>"
+                     f'<td class="nw">{_e(_size(a["bytes"]))}</td>'
                      f"<td>{'<span class=bad>yes</span>' if a['disabled'] else 'no'}</td>"
                      f"<td>{'yes' if a['pq_keys'] else '<span class=warn>no</span>'}</td>"
                      f"<td>{toggle}{delete}</td></tr>")
@@ -3625,8 +3776,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                      f"</code><br><span class=muted>{_e(v['kind'])}</span></td>"
                      f"<td>{_e(', '.join(v['owners']) or '-')}</td>"
                      f"<td>{members}</td><td>{_e(v['key_generation'])}</td>"
-                     f"<td>{_e(v['post_quantum'])}</td><td>{_e(_size(v['bytes']))}</td>"
-                     f"<td>{_e(v['updated_at'] or '-')}<br><span class=muted>"
+                     f"<td>{_e(v['post_quantum'])}</td>"
+                     f'<td class="nw">{_e(_size(v["bytes"]))}</td>'
+                     f"<td>{_when(v['updated_at'] or '-')}<br><span class=muted>"
                      f"revision {_e(v['revision'])}</span></td><td>{actions}</td></tr>")
         body = ('<p class=muted>A vault\'s name is encrypted on the devices, so '
                 "the server cannot show it: vaults are listed by their id.</p>"
@@ -3684,10 +3836,10 @@ class AdminHandler(BaseHTTPRequestHandler):
         else:
             state = "<p><span class=bad>Closed</span>: nobody can make an account.</p>"
         body = f'<div class="card"><h2>Sign-up</h2>{state}'
-        body += self._post_form(session, "/admin/signup/new", "", "New code",
-                                confirm="Make a new sign-up code? The old "
-                                        "one (or the token) stops working "
-                                        "for sign-up.", main=True)
+        new = self._post_form(session, "/admin/signup/new", "", "New code",
+                              confirm="Make a new sign-up code? The old "
+                                      "one (or the token) stops working "
+                                      "for sign-up.", main=True, klass="act")
         body += self._post_form(session, "/admin/signup/close", "",
                                 "Close sign-up", danger=True,
                                 confirm="Close sign-up?")
@@ -3697,7 +3849,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         body += self._post_form(session, "/admin/signup/token",
                                 self._password_field(), "Show the token")
         body += "</div>"
-        return self._page("Sign-up", body, session, "signup")
+        return self._page("Sign-up", body, session, "signup", action=new)
 
     def _post_signup(self, session, form, path):
         accounts = self.state.accounts
@@ -3828,22 +3980,23 @@ class AdminHandler(BaseHTTPRequestHandler):
         for line in lines[:500]:
             rest = {k: v for k, v in line.items()
                     if k not in ("at", "event", "by", "address")}
-            rows += (f"<tr><td>{_e(line.get('at', ''))}</td>"
+            rows += (f"<tr><td>{_when(line.get('at', ''))}</td>"
                      f"<td>{_e(line.get('event', ''))}</td>"
                      f"<td>{_e(line.get('by', ''))}</td>"
                      f"<td>{_e(line.get('address', ''))}</td>"
                      f"<td>{_e(json.dumps(rest, sort_keys=True) if rest else '')}"
                      "</td></tr>")
         access = list(getattr(self.state.sync, "recent_log", []))[::-1][:200]
-        body = ('<form class="row" method="get" action="/admin/log">'
+        body = ('<div class="card"><form class="row" method="get" '
+                'action="/admin/log">'
                 f'<select name="kind" aria-label="Show">{options}</select>'
                 f'<input name="q" value="{_e(text)}" placeholder="Filter" '
                 'aria-label="Filter"><button class=main>Filter</button>'
                 f'<a href="/admin/log.csv?{_e(query)}">Download as CSV</a></form>'
-                '<div class="card scroll"><table><tr><th>When</th><th>Event'
+                '<div class="scroll"><table><tr><th>When</th><th>Event'
                 "</th><th>By</th><th>Address</th><th>Details</th></tr>"
                 f"{rows or '<tr><td colspan=5 class=muted>Nothing.</td></tr>'}"
-                '</table></div><div class="card"><h2>Recent requests</h2>'
+                '</table></div></div><div class="card"><h2>Recent requests</h2>'
                 f"<pre>{_e(chr(10).join(access)) or 'None yet.'}</pre></div>")
         return self._page("Log", body, session, "log")
 
@@ -3957,14 +4110,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         body = (f'<p class=muted>In <code>{_e(state.backup_dir)}</code> on the '
                 "server, readable by the server's own account only. A backup "
                 "holds the vaults as the server has them, encrypted.</p>"
-                '<div class="card">' +
-                self._post_form(session, "/admin/backups/make", "",
-                                "Make a backup now", main=True) +
-                '</div><div class="card scroll"><table><tr><th>Backup</th>'
+                '<div class="card scroll"><table><tr><th>Backup</th>'
                 "<th>Made</th><th>Size</th><th></th></tr>"
                 f"{rows or '<tr><td colspan=4 class=muted>No backups yet.</td></tr>'}"
                 "</table></div>")
-        return self._page("Backups", body, session, "backups")
+        make = self._post_form(session, "/admin/backups/make", "",
+                               "Make a backup now", main=True, klass="act")
+        return self._page("Backups", body, session, "backups", action=make)
 
     def _post_make_backup(self, session, form, path):
         try:
@@ -4259,6 +4411,7 @@ def certificate_facts(path: str) -> dict:
         expires = ssl.cert_time_to_seconds(decoded["notAfter"])
         facts["expires"] = datetime.fromtimestamp(
             expires, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        facts["expires_at"] = expires
     except Exception:
         pass
     return facts
