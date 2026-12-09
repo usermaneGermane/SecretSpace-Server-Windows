@@ -369,6 +369,91 @@ def test_one_green_button_per_page_at_most(admin, alice):
     assert "<button class=main>Log in</button>" in page
 
 
+# --- the menu on the left (5.1.3) -------------------------------------------------
+
+MENU = [("Overview", ["/admin/status", "/admin/log"]),
+        ("People", ["/admin/accounts", "/admin/signup", "/admin/admins"]),
+        ("Data", ["/admin/vaults", "/admin/backups"]),
+        ("System", ["/admin/network"])]
+
+
+def menu_of(page):
+    """The menu's groups and links, and the links marked as the current page."""
+    side = re.search(r'<aside class="side">(.*?)</aside>', page, re.S).group(1)
+    groups = [(label, re.findall(r'<a href="([^"]+)"', links)) for label, links in
+              re.findall(r'<div class="group"><p>([^<]*)</p>(.*?)</div>', side)]
+    current = re.findall(r'<a href="([^"]+)"[^>]*aria-current="page"', side)
+    return groups, current, side
+
+
+def test_every_page_has_the_menu_on_the_left(admin):
+    browser = admin.browser()
+    for path in (p for p in PAGES if p != "/admin/log.csv"):
+        _, _, page = browser.get(path)
+        groups, current, side = menu_of(page)
+        assert groups == MENU, path
+        assert current == [path], path
+        assert page.count('aria-current="page"') == 1, path
+        assert f'<a href="{path}" class="on" aria-current="page">' in side
+        assert "<strong>SecretSpace Server</strong>" in side
+        assert f" · running · {secretspace_server.SERVER_VERSION}</span>" in side
+        assert '<form method="post" action="/admin/logout">' in side
+        assert 'name="csrf"' in side
+        # The group's name above the title.
+        group = next(g for g, links in MENU if path in links)
+        assert f'<p class="over">{group}</p><h1>' in page
+
+
+def test_the_menu_shows_the_host_the_browser_used(admin):
+    browser = admin.browser()
+    page = browser.get("/admin/status")[2]
+    assert f'<span><i class="dot" aria-hidden="true"></i>127.0.0.1:{admin.port}' \
+        " · running · " in page
+    for host, shown in (("server.lan:443", "server.lan"),
+                        ("[fd00::5]:443", "[fd00::5]"),
+                        ("server.lan:8443", "server.lan:8443"),
+                        ("x" * 101, "this server")):
+        page = browser.request("GET", "/admin/status",
+                               headers={"Host": host})[2]
+        assert f'</i>{shown} · running · ' in page, host
+
+
+def test_a_hostile_host_header_is_only_shown_escaped(admin):
+    browser = admin.browser()
+    hostile = '<script>alert(1)</script>"x'
+    status, headers, page = browser.request("GET", "/admin/status",
+                                            headers={"Host": hostile})
+    assert status == 200
+    assert "<script>alert" not in page and '"x ·' not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&quot;x · running" in page
+    # It is never trusted for anything else: every link and form stays on
+    # this page's own paths, and the redirects are relative.
+    assert set(re.findall(r'(?:href|action|src)="([^"]*)"', page)) <= {
+        f"/admin/{p}" for p in ("style.css", "app.js", "logout", "status",
+                                "log", "accounts", "signup", "admins",
+                                "vaults", "backups", "network", "helper",
+                                "status/check-update")}
+    assert page.count("alert(1)") == 1
+    status, headers, _ = browser.request("GET", "/admin", headers={"Host": hostile})
+    assert status == 303 and headers["Location"] == "/admin/status"
+    # A POST with that Host still needs this page's real Origin: a forged
+    # pair is refused, never let through because the Host said so.
+    status, _, _ = browser.request(
+        "POST", "/admin/signup/new", {"csrf": browser.csrf_token},
+        origin="https://evil.example", headers={"Host": "evil.example:443"})
+    assert status == 403
+    assert admin.accounts.signup() is None
+
+
+def test_the_login_page_has_no_menu(admin):
+    status, _, page = Browser(admin.port).get("/admin/login")
+    assert status == 200
+    assert '<aside' not in page and 'class="side"' not in page
+    assert "aria-current" not in page and "/admin/logout" not in page
+    assert '<main class="alone"><p class="brand">SecretSpace Server</p>' \
+        "<h1>Log in</h1>" in page
+
+
 # --- logging in -------------------------------------------------------------------
 
 def test_every_page_needs_a_login(admin):
@@ -418,7 +503,9 @@ def test_a_login(admin):
     assert "Max-Age" not in session[0] and "Expires" not in session[0]
     assert secretspace_server.ADMIN_COOKIE.startswith("__Host-")
     status, _, page = browser.get("/admin/status")
-    assert status == 200 and f"Log out {ADMIN}" in page
+    # The menu on the left (5.1.3): the admin's name, then Log out.
+    assert status == 200 and f'<div class="who"><span>{ADMIN}</span>' in page
+    assert '<button class="link">Log out</button>' in page
     line = admin.last("admin_login")
     assert line["by"] == ADMIN and line["address"] == "127.0.0.1"
 
@@ -668,15 +755,89 @@ def test_a_good_login_clears_the_count(admin):
 
 # --- Status ------------------------------------------------------------------------
 
+def tiles(page):
+    """The Status page's summary tiles: {label: (value, class, note)}."""
+    return {label: (value, look, note) for label, look, value, note in re.findall(
+        r'<div class="tile"><span>([^<]*)</span><strong(?: class="(\w+)")?>'
+        r"([^<]*)</strong><small>([^<]*)</small></div>", page)}
+
+
 def test_status(admin, alice):
     _, _, page = admin.browser().get("/admin/status")
     assert secretspace_server.SERVER_VERSION in page
-    assert "Running since" in page and "Disk" in page and "free of" in page
-    assert "<dt>Accounts</dt><dd>1</dd>" in page
-    assert "<dt>Vaults</dt><dd>1</dd>" in page
+    assert "Running since" in page and "free of" in page
+    found = tiles(page)
+    assert list(found) == ["Accounts", "Vaults", "Disk free", "Certificate"]
+    assert found["Accounts"][0] == "1" and found["Vaults"][0] == "1"
+    assert re.fullmatch(r"[\d.]+ (bytes|KB|MB|GB|TB)", found["Disk free"][0])
+    assert found["Disk free"][2].startswith("free of ")
+    assert found["Certificate"] == ("off", "", "HTTPS is off")
     assert f"sync {admin.server.port}, admin page {admin.port}" in page
     assert "windows 5.0.0" in page and "not checked" in page
     assert "<dt>HTTPS</dt><dd>off</dd>" in page
+    # Both cards side by side, every value of before still there.
+    assert '<div class="pair"><div class="card"><h2>This server</h2>' in page
+    for label in ("Version", "Running since", "Platform", "Ports",
+                  "Oldest apps served", "Store", "HTTPS"):
+        assert f"<dt>{label}</dt>" in page, label
+    assert "<h2>Update and restart</h2>" in page
+    assert page.count('name="password"') == 2
+
+
+def fake_certificate(admin, monkeypatch, days):
+    monkeypatch.setattr(admin.server.httpd, "tls_cert", "fake.pem",
+                        raising=False)
+    at = secretspace_server.time.time() + days * 86400
+    monkeypatch.setattr(secretspace_server, "certificate_facts", lambda path: {
+        "sha256": "ab" * 32, "expires_at": at,
+        "expires": secretspace_server.datetime.fromtimestamp(
+            at, secretspace_server.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+
+
+@pytest.mark.parametrize("days, shown, look", [
+    (3653, "10 years", "good"), (250, "8 months", "good"),
+    (31, "31 days", "good"), (30, "30 days", "bad"), (12, "12 days", "bad"),
+    (0.5, "less than a day", "bad"), (-2, "expired", "bad")])
+def test_the_certificate_tile_is_red_from_30_days(admin, monkeypatch, days,
+                                                  shown, look):
+    fake_certificate(admin, monkeypatch, days)
+    page = admin.browser().get("/admin/status")[2]
+    value, klass, note = tiles(page)["Certificate"]
+    assert (value, klass) == (shown, look)
+    assert note.startswith("on " if days < 0 else "until ")
+    assert '<dt>Certificate SHA-256</dt><dd><code class="hash">' + "ab" * 32 in page
+    assert "<dt>HTTPS</dt><dd>on; expires " in page
+
+
+def test_time_left():
+    left = secretspace_server._time_left
+    day = 86400
+    assert [left(n * day) for n in (730, 365, 364, 60, 59, 1)] == [
+        "2 years", "1 year", "12 months", "2 months", "59 days", "1 day"]
+    assert left(0) == "expired" and left(-day) == "expired"
+    assert left(3600) == "less than a day"
+    # A new certificate (3650 days), seen a minute later, is still 10 years.
+    assert left(3650 * day - 60) == "10 years"
+    assert left(11.5 * day) == "12 days"
+
+
+def test_a_time_in_a_table_breaks_only_between_date_and_time():
+    when = secretspace_server._when
+    assert when("2026-12-09T13:53:40Z") == (
+        '<span class="nw">2026-12-09</span><wbr><span class="nw">T13:53:40Z</span>')
+    assert when("-") == "-"
+    assert when("<b>") == "&lt;b&gt;"
+    assert "<script>" not in when("2026-12-09T<script>")
+
+
+def test_the_main_action_sits_in_the_page_header(admin):
+    browser = admin.browser()
+    for path, button in (("/admin/status", "Check for update"),
+                         ("/admin/signup", "New code"),
+                         ("/admin/backups", "Make a backup now")):
+        page = browser.get(path)[2]
+        head = re.search(r'<div class="head">(.*?)</div><(div|/main)', page).group(1)
+        assert f"<button class=main>{button}</button>" in head, path
 
 
 def test_check_for_update_only_when_asked(admin, monkeypatch):
