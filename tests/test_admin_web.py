@@ -1602,6 +1602,23 @@ def test_health_lists_the_admin_web_page(server):
     assert "admin-web" in body["features"] and "admin" in body["features"]
 
 
+def test_health_says_the_admin_port(server):
+    """5.1.6: the apps build the admin page's link from it."""
+    server.httpd.admin_port = 8443
+    _, _, body = server.request("GET", "/health", token=None)
+    assert body["admin_port"] == 8443 and type(body["admin_port"]) is int
+
+
+def test_health_admin_port_is_0_when_the_page_is_off(server):
+    secretspace_server.start_admin(server.httpd, Args(admin_port="0"))
+    _, _, body = server.request("GET", "/health", token=None)
+    assert body["admin_port"] == 0
+    # Off because HTTPS is: asked for 8443, it is still 0.
+    secretspace_server.start_admin(server.httpd, Args(admin_port="8443"))
+    _, _, body = server.request("GET", "/health", token=None)
+    assert body["admin_port"] == 0
+
+
 def test_the_old_admin_list_is_gone():
     assert not hasattr(secretspace_server, "ADMINS_FILE")
     assert not hasattr(secretspace_server.AccountStore, "admins")
@@ -1684,6 +1701,17 @@ def test_over_https_end_to_end(server, tmp_path):
     secretspace_server.start_admin(server.httpd, Args(admin_port=str(port)))
     admin_httpd = server.httpd.admin_httpd
     try:
+        # /health (the sync port, now HTTPS) says the port the page runs
+        # on: the configured one.
+        sync = http.client.HTTPSConnection(
+            "127.0.0.1", server.port, timeout=20,
+            context=ssl.create_default_context(cafile=cert))
+        try:
+            sync.request("GET", "/health")
+            health = json.loads(sync.getresponse().read().decode("utf-8"))
+        finally:
+            sync.close()
+        assert health["admin_port"] == port
         context = ssl.create_default_context(cafile=cert)
 
         def ask(method, path, body=None, headers=None):

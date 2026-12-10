@@ -330,7 +330,8 @@ def test_with_ufw_on_setup_adds_the_rule_itself(tmp_path):
 def test_every_network_gets_one_rule_each(tmp_path):
     _, system = run_setup(tmp_path, answers=["", "", ""],
                           system=FakeSystem(ufw=True))
-    assert len(system.ran("ufw allow from")) == 2
+    # The sync port's (the admin page's port 443 has its own rules, 5.1.6).
+    assert len(system.ran("port 8787")) == 2
 
 
 def test_a_new_port_replaces_the_old_rule(tmp_path):

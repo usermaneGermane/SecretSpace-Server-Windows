@@ -1809,6 +1809,10 @@ class Handler(BaseHTTPRequestHandler):
             # "pq-only" = SecretSpace 5.0: only hybrid wrapped keys, each with
             # its ML-DSA signature, sign-up with post-quantum keys, sharing
             # only with accounts that have them, apps 5.0.0 or newer (5.0.0).
+            # "admin_port" (not a feature: a field) = the port the admin web
+            # page runs on, 0 when it is off or could not start (5.1.6). An
+            # app links to https://<host>[:port]/admin from it, without
+            # ":port" for 443, and assumes 443 when the field is missing.
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
@@ -1817,7 +1821,9 @@ class Handler(BaseHTTPRequestHandler):
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
                                                  "pq2", "pq-only",
-                                                 "admin-web"]})
+                                                 "admin-web"],
+                                    "admin_port": int(getattr(
+                                        self.server, "admin_port", 0) or 0)})
         if self._refused():
             return None
         if self._is_v2():

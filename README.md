@@ -870,7 +870,13 @@ travels.
 `/v2/admin/...` — the API of the 5.0 apps' *Server admin* window — answers
 **410** with `Server admin moved to the web page: https://<server>/admin`,
 logged in or not. `/health` keeps `"admin"` among its features so that
-those apps still ask and show that answer, and adds `"admin-web"`. The
+those apps still ask and show that answer, and adds `"admin-web"`.
+
+From 5.1.6 `/health` also says the page's port: `"admin_port": 443` (a
+number; `0` when the page is off or could not start). The apps build their
+*Open server admin page* link from it — `https://<server>/admin` for 443,
+`https://<server>:<port>/admin` for another port — and assume 443 when a
+server older than 5.1.6 leaves the field out. The
 account-based admin list (`_v2\admins.json`) is no longer read; web admins
 are in `_v2\admin_web.json` (see
 [Server admin web page](#server-admin-web-page-510)).
