@@ -948,7 +948,7 @@ accounts as the Windows and Linux apps, side by side with them:
   with web admins set by `secretspace-setup admin password NAME`. The app
   window (Windows 4.14 - 5.0, Linux 2.12 - 5.0) is gone; on a 5.1 server it
   says where the page is. The 5.1 apps only link to the page. Server 5.1
-  serves every 5.0 app; Android and iPhone stay 5.0.
+  serves every 5.0 app; Android and iPhone are 5.1 from 5.1.1.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
 - **SecretSpace 5.0 is post-quantum only.** Server 5.0.0 refuses apps older
