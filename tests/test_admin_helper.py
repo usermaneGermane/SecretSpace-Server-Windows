@@ -77,8 +77,95 @@ def test_everything_else_is_refused(action, args):
 
 def test_the_allow_list_is_exactly_the_designs():
     assert secretspace_server.HELPER_ACTIONS == (
-        "set-port", "firewall-allow", "firewall-remove", "tls-new", "update",
-        "restart")
+        "set-port", "set-admin-networks", "firewall-allow", "firewall-remove",
+        "tls-new", "update", "restart")
+
+
+# --- set-admin-networks (5.1.6) -----------------------------------------------------
+
+@pytest.mark.parametrize("text, clean", [
+    ("192.168.1.0/24", "192.168.1.0/24"),
+    ("192.168.1.0/24,10.8.0.0/24", "192.168.1.0/24,10.8.0.0/24"),
+    ("192.168.1.77/24", "192.168.1.0/24"),           # strict=False
+    ("10.0.0.5", "10.0.0.5/32"),
+    ("fd00::/8,FE80::/10", "fd00::/8,fe80::/10"),
+    ("10.0.0.0/8,10.0.0.0/8", "10.0.0.0/8"),          # each once
+    (",".join(f"10.{i}.0.0/16" for i in range(16)),
+     ",".join(f"10.{i}.0.0/16" for i in range(16))),
+    (",".join(f"fd00:1234:5678:{i + 1:x}::/64" for i in range(16)),
+     ",".join(f"fd00:1234:5678:{i + 1:x}::/64" for i in range(16))),
+])
+def test_set_admin_networks_takes(text, clean):
+    assert check("set-admin-networks", [text]) == [clean]
+
+
+@pytest.mark.parametrize("args", [
+    [], ["10.0.0.0/8", "10.1.0.0/16"], ["10.0.0.0/8, 10.1.0.0/16"],
+    [" 10.0.0.0/8"], ["10.0.0.0/8 "], ["0.0.0.0/0"], ["::/0"],
+    ["10.0.0.0/8,0.0.0.0/0"], ["10.0.0.0/8,::/0"], ["10.0.0.0/8;rm"],
+    ["10.0.0.0/8;rm -rf /"], ["-10.0.0.0/8"], ["--help"], ["-h"],
+    ["10.0.0.0/8,-x"], ["10.0.0.0/8\n10.1.0.0/16"], ["10.0.0.0/8`id`"],
+    ["10.0.0.0/8$(id)"], ["10.0.0.0/8|id"], ["10.0.0.0/8&id"],
+    ["default"], ["any"], ["300.1.1.1/8"], ["10.0.0.0/33"], ["fe80::1%eth0"],
+    ["10.0.0.0/8,,10.1.0.0/16"], [","], [""], ["abc"], ["dead:beef"],
+    [",".join(f"10.{i}.0.0/16" for i in range(17))], ["1" * 1025],
+    [10], "10.0.0.0/8", None,
+])
+def test_set_admin_networks_refuses(args):
+    with pytest.raises(ValueError):
+        check("set-admin-networks", args)
+
+
+def test_set_admin_networks_writes_sync_env_and_restarts_after(set_up):
+    reply, then, system = dispatch(set_up, {
+        "action": "set-admin-networks",
+        "args": ["192.168.1.0/24,10.8.0.0/24"]})
+    assert reply["ok"] is True, reply
+    assert settings(set_up)["ADMIN_NETWORKS"] == "192.168.1.0/24,10.8.0.0/24"
+    assert settings(set_up)["PORT"] == "8787"
+    # The ufw rules for the admin page (443), as `admin networks` adds them.
+    assert system.ran("ufw allow from 192.168.1.0/24 to any port 443 proto tcp")
+    assert system.ran("ufw allow from 10.8.0.0/24 to any port 443 proto tcp")
+    assert "answers on: 192.168.1.0/24, 10.8.0.0/24" in reply["message"]
+    assert not system.restarted                      # not yet
+    then()
+    assert system.restarted
+
+
+def test_set_admin_networks_runs_the_setup_with_an_argument_list(set_up):
+    seen = []
+
+    def setup(argv, ask, say, run):
+        seen.append(argv)
+    reply, then, _ = dispatch(set_up, {"action": "set-admin-networks",
+                                       "args": ["10.8.0.7/24"]}, setup=setup)
+    assert reply["ok"] is True and then is not None
+    assert seen == [["--config-dir", str(set_up), "--platform", "linux",
+                     "--defer-restart", "admin", "networks", "10.8.0.0/24"]]
+
+
+def test_set_admin_networks_on_windows_updates_the_task(tmp_path):
+    run_setup(tmp_path, argv=["setup", "--host", "0.0.0.0", "--port", "8787"],
+              platform="windows")
+    reply, then, system = dispatch(tmp_path, {
+        "action": "set-admin-networks", "args": ["10.8.0.0/24"]},
+        platform="windows")
+    assert reply["ok"] is True, reply
+    assert settings(tmp_path)["ADMIN_NETWORKS"] == "10.8.0.0/24"
+    task = system.ran("Register-ScheduledTask")
+    assert task and "--admin-networks 10.8.0.0/24" in task[-1]
+    assert not system.ran("ufw")
+    assert then is not None
+
+
+@pytest.mark.parametrize("args", [["0.0.0.0/0"], ["10.0.0.0/8;rm"],
+                                  ["-10.0.0.0/8"], ["10.0.0.0/8 10.1.0.0/16"]])
+def test_a_bad_set_admin_networks_does_nothing(set_up, args):
+    before = (set_up / "sync.env").read_text()
+    reply, then, system = dispatch(set_up, {"action": "set-admin-networks",
+                                            "args": args})
+    assert reply["ok"] is False and then is None and system.calls == []
+    assert (set_up / "sync.env").read_text() == before
 
 
 # --- carrying it out ------------------------------------------------------------------

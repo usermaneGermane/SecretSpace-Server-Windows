@@ -164,6 +164,7 @@ PAGES = ("/admin/status", "/admin/accounts", "/admin/vaults", "/admin/signup",
          "/admin/admins", "/admin/log", "/admin/log.csv", "/admin/network",
          "/admin/backups")
 POSTS = ("/admin/logout", "/admin/status/check-update", "/admin/helper",
+         "/admin/network/admin-networks",
          "/admin/accounts/disable", "/admin/accounts/enable",
          "/admin/accounts/delete", "/admin/vaults/remove-member",
          "/admin/vaults/label", "/admin/vaults/delete", "/admin/signup/new", "/admin/signup/close",
@@ -961,6 +962,137 @@ def test_wrong_passwords_on_the_page_pause_it_too(admin):
     assert "Too many wrong passwords" in browser.get("/admin/status")[2]
 
 
+# --- Allowed networks (5.1.6) -------------------------------------------------------
+
+def networks_post(browser, networks, password=PASSWORD, **kw):
+    return browser.post("/admin/network/admin-networks",
+                        {"networks": networks, "password": password}, **kw)
+
+
+def test_the_network_page_has_the_allowed_networks_panel(admin):
+    page = admin.browser().get("/admin/network")[2]
+    assert '<summary class="btn">Allowed networks…</summary>' in page
+    assert 'action="/admin/network/admin-networks"' in page
+    # Prefilled with the list in use, the password asked again.
+    assert 'class="wide" name="networks" required' in page
+    assert ('value="127.0.0.0/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, '
+            '192.168.0.0/16, fc00::/7, fe80::/10"') in page
+    form = page[page.index('action="/admin/network/admin-networks"'):]
+    form = form[:form.index("</form>")]
+    assert 'name="password"' in form and 'name="csrf"' in form
+    assert ">Save networks</button>" in form
+    assert "Your address, <b>127.0.0.1</b>" in page
+    assert "log in again in a minute" in page
+
+
+def test_allowed_networks_asks_the_helper(admin):
+    browser = admin.browser()
+    status, _, _ = networks_post(browser, "127.0.0.1/8, 192.168.1.77/24 ,fd00::/8")
+    assert status == 303
+    sent = ["127.0.0.0/8,192.168.1.0/24,fd00::/8"]
+    assert admin.helper.calls == [{"action": "set-admin-networks", "args": sent,
+                                   "admin": ADMIN, "address": "127.0.0.1"}]
+    assert admin.last("admin_networks_set")["networks"] == sent[0]
+    assert admin.last("admin_networks_set")["by"] == ADMIN
+    line = admin.last("admin_helper")
+    assert (line["action"], line["args"], line["ok"]) == \
+        ("set-admin-networks", sent, True)
+    page = browser.get("/admin/network")[2]
+    assert "The helper did it. The server restarts now: log in again in a " \
+           "minute." in page
+    assert "password" not in json.dumps(admin.helper.calls)
+
+
+@pytest.mark.parametrize("networks, why", [
+    ("192.168.1.0/24", "You would lock yourself out"),
+    ("10.0.0.0/8,fd00::/8", "You would lock yourself out"),
+    ("127.0.0.0/8,abc", "abc is not an IP network"),
+    ("127.0.0.0/8,nonsense", "Type IP networks"),
+    ("127.0.0.0/8,10.0.0.0/33", "is not an IP network"),
+    (",".join(["127.0.0.0/8"] + [f"10.{i}.0.0/16" for i in range(16)]),
+     "At most 16 networks"),
+    ("127.0.0.0/8,0.0.0.0/0", "not on a LAN page"),
+    ("127.0.0.0/8,::/0", "not on a LAN page"),
+    ("0.0.0.0/0", "not on a LAN page"),
+    ("", "Type IP networks"),
+    ("127.0.0.0/8;rm -rf /", "Type IP networks"),
+    ("127.0.0.0/8,,10.0.0.0/8", "is empty"),
+])
+def test_allowed_networks_refuses(admin, networks, why):
+    browser = admin.browser()
+    status, _, _ = networks_post(browser, networks)
+    assert status == 303
+    assert admin.helper.calls == []
+    assert admin.last("admin_networks_set") is None
+    page = browser.get("/admin/network")[2]
+    assert why in page and "Nothing was done" in page
+
+
+def test_allowed_networks_asks_for_the_password_again(admin):
+    browser = admin.browser()
+    networks_post(browser, "127.0.0.0/8", password="wrong password here")
+    assert admin.helper.calls == []
+    assert admin.last("admin_networks_set") is None
+    assert "That is not your admin password" in browser.get("/admin/network")[2]
+    assert admin.last("admin_reask_failed")["by"] == ADMIN
+
+
+def test_allowed_networks_needs_the_csrf_token_and_the_origin(admin):
+    browser = admin.browser()
+    status, _, text = networks_post(browser, "127.0.0.0/8", csrf=False)
+    assert status == 403 and "security token" in text
+    status, _, text = networks_post(browser, "127.0.0.0/8", origin=False)
+    assert status == 403 and "Origin" in text
+    status, _, _ = networks_post(browser, "127.0.0.0/8",
+                                 origin="https://evil.example")
+    assert status == 403
+    assert admin.helper.calls == []
+
+
+def test_set_admin_networks_is_not_taken_on_the_plain_helper_route(admin):
+    """It skips the lock-out check there, so only Allowed networks sends it."""
+    browser = admin.browser()
+    helper_post(browser, "set-admin-networks", "192.168.1.0/24")
+    assert admin.helper.calls == []
+    assert "Allowed networks" in browser.get("/admin/network")[2]
+
+
+def test_allowed_networks_takes_effect_and_is_kept(admin, server, tmp_path,
+                                                   monkeypatch):
+    """Through the real helper dispatch (FakeSystem for every command): the
+    list is written to sync.env, and the server started from that file
+    answers only on it."""
+    import secretspace_setup
+    from test_server_setup import FakeSystem
+    env = tmp_path / "sync.env"
+    system = FakeSystem(active=True, ufw=True)
+    monkeypatch.setattr(secretspace_setup.shutil, "which", lambda name: "/bin/x")
+
+    class Helper:
+        calls = []
+
+        def call(self, request):
+            self.calls.append(request)
+            reply, then = secretspace_setup.helper_dispatch(
+                request, str(tmp_path), "linux", system)
+            if then:
+                then()
+            return reply
+    admin.state.helper = Helper()
+    browser = admin.browser()
+    networks_post(browser, "127.0.0.0/8,192.168.1.0/24")
+    assert secretspace_setup.read_settings(env)["ADMIN_NETWORKS"] == \
+        "127.0.0.0/8,192.168.1.0/24"
+    assert system.ran("ufw allow from 192.168.1.0/24 to any port")
+    assert system.restarted
+    # What the restarted server reads.
+    port, networks = secretspace_server.resolve_admin(
+        Args(), secretspace_setup.read_env(env))
+    assert [str(n) for n in networks] == ["127.0.0.0/8", "192.168.1.0/24"]
+    assert secretspace_server.admin_address_allowed("192.168.1.9", networks)
+    assert not secretspace_server.admin_address_allowed("10.0.0.9", networks)
+
+
 def test_a_helper_that_refuses_or_is_missing(admin):
     browser = admin.browser()
     admin.helper.reply = {"ok": False, "message": "ufw said no"}
@@ -1602,6 +1734,23 @@ def test_health_lists_the_admin_web_page(server):
     assert "admin-web" in body["features"] and "admin" in body["features"]
 
 
+def test_health_says_the_admin_port(server):
+    """5.1.6: the apps build the admin page's link from it."""
+    server.httpd.admin_port = 8443
+    _, _, body = server.request("GET", "/health", token=None)
+    assert body["admin_port"] == 8443 and type(body["admin_port"]) is int
+
+
+def test_health_admin_port_is_0_when_the_page_is_off(server):
+    secretspace_server.start_admin(server.httpd, Args(admin_port="0"))
+    _, _, body = server.request("GET", "/health", token=None)
+    assert body["admin_port"] == 0
+    # Off because HTTPS is: asked for 8443, it is still 0.
+    secretspace_server.start_admin(server.httpd, Args(admin_port="8443"))
+    _, _, body = server.request("GET", "/health", token=None)
+    assert body["admin_port"] == 0
+
+
 def test_the_old_admin_list_is_gone():
     assert not hasattr(secretspace_server, "ADMINS_FILE")
     assert not hasattr(secretspace_server.AccountStore, "admins")
@@ -1684,6 +1833,17 @@ def test_over_https_end_to_end(server, tmp_path):
     secretspace_server.start_admin(server.httpd, Args(admin_port=str(port)))
     admin_httpd = server.httpd.admin_httpd
     try:
+        # /health (the sync port, now HTTPS) says the port the page runs
+        # on: the configured one.
+        sync = http.client.HTTPSConnection(
+            "127.0.0.1", server.port, timeout=20,
+            context=ssl.create_default_context(cafile=cert))
+        try:
+            sync.request("GET", "/health")
+            health = json.loads(sync.getresponse().read().decode("utf-8"))
+        finally:
+            sync.close()
+        assert health["admin_port"] == port
         context = ssl.create_default_context(cafile=cert)
 
         def ask(method, path, body=None, headers=None):

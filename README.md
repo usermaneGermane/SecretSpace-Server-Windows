@@ -212,7 +212,7 @@ HTTPS on** in the menu).
 | Sign-up | open or closed, the code | a new code, copy the code, close (or open) sign-up, show the token |
 | Web admins | names, last login | add, change a password, remove (not yourself) |
 | Log | logins, failed logins, every admin action, recent requests | show everything, logins, failed or admin actions; search by name, address or action; download as CSV |
-| Network & HTTPS | the sync port, the page's port, extra firewall addresses, the certificate | change a port, let an address in or out, make a new certificate (every device then needs the new certificate file) |
+| Network & HTTPS | the sync port, the page's port, who may open the page (admin networks), extra firewall addresses, the certificate | change a port, change the allowed networks (5.1.6), let an address in or out, make a new certificate (every device then needs the new certificate file) |
 | Backups | the backups in `C:\ProgramData\SecretSpace Server\backups` | make one now, delete old ones |
 
 Taking a member out of a vault does not change the vault's key — the server
@@ -272,6 +272,15 @@ Both go into `sync.env` (`SECRETSPACE_ADMIN_PORT`,
 `SECRETSPACE_ADMIN_NETWORKS`), the task and the firewall rule, and the
 server restarts.
 
+**Allowed networks (5.1.6).** *Network & HTTPS → Allowed networks…* edits
+the same list on the page: up to 16 networks separated by commas, prefilled
+with the list in use. It asks for your password again and refuses a list
+that leaves out your own address ("You would lock yourself out"), a network
+that is not a CIDR, and everyone (`0.0.0.0/0`, `::/0`). The helper's
+`set-admin-networks` then runs `admin networks` as SYSTEM, which writes
+`sync.env` and the server's task, and restarts the server: log in again in a minute. The change is in the
+admin log (`admin_networks_set`).
+
 **Security:**
 
 - Plain HTML and a little JavaScript from the server itself; no external
@@ -301,6 +310,7 @@ them as the setup's own commands — never a shell:
 | Action | What it does |
 |---|---|
 | `set-port sync N` / `set-port admin N` | the sync port (1024–65535) or the page's (0 = off), then a restart |
+| `set-admin-networks CIDRS` | who may open the page (5.1.6): one argument, up to 16 comma-separated IPv4/IPv6 networks such as `10.0.0.0/8,192.168.1.0/24`, only the characters `0-9 a-f A-F : . / ,`, never everyone (`/0`); runs `admin networks`, then a restart |
 | `firewall-allow CIDR` / `firewall-remove CIDR` | an extra address or network in the firewall rule (never everyone) |
 | `tls-new [HOST]` | a new certificate, also for HOST if given, then a restart |
 | `update` | downloads `SecretSpace-Server-Installer.exe` of the newest release from GitHub, checks it against the SHA-256 in that release's `SHA256SUMS.txt`, and runs it silently |
@@ -870,7 +880,13 @@ travels.
 `/v2/admin/...` — the API of the 5.0 apps' *Server admin* window — answers
 **410** with `Server admin moved to the web page: https://<server>/admin`,
 logged in or not. `/health` keeps `"admin"` among its features so that
-those apps still ask and show that answer, and adds `"admin-web"`. The
+those apps still ask and show that answer, and adds `"admin-web"`.
+
+From 5.1.6 `/health` also says the page's port: `"admin_port": 443` (a
+number; `0` when the page is off or could not start). The apps build their
+*Open server admin page* link from it — `https://<server>/admin` for 443,
+`https://<server>:<port>/admin` for another port — and assume 443 when a
+server older than 5.1.6 leaves the field out. The
 account-based admin list (`_v2\admins.json`) is no longer read; web admins
 are in `_v2\admin_web.json` (see
 [Server admin web page](#server-admin-web-page-510)).
@@ -932,7 +948,7 @@ accounts as the Windows and Linux apps, side by side with them:
   with web admins set by `secretspace-setup admin password NAME`. The app
   window (Windows 4.14 - 5.0, Linux 2.12 - 5.0) is gone; on a 5.1 server it
   says where the page is. The 5.1 apps only link to the page. Server 5.1
-  serves every 5.0 app; Android and iPhone stay 5.0.
+  serves every 5.0 app; Android and iPhone are 5.1 from 5.1.1.
 - **HTTPS with one command** needs server 2.2.1, and apps 4.0.1 / 2.0.1 to
   keep their sync state when the address changes.
 - **SecretSpace 5.0 is post-quantum only.** Server 5.0.0 refuses apps older

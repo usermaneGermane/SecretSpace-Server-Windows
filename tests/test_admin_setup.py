@@ -229,11 +229,126 @@ def test_admin_port_before_the_setup(tmp_path):
     assert "Run the setup first" in str(stop.value)
 
 
-def test_admin_port_with_ufw_on_says_which_rule_to_add(tmp_path):
+# The admin page's ufw rules (5.1.6): added like the sync port's, for each
+# of its admin_networks, when ufw is on; only said when it is not.
+DEFAULT_SOURCES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                   "fc00::/7", "fe80::/10"]
+
+
+def ufw_allows(system):
+    return [c for c in system.ran("ufw allow") if not c.startswith("ufw delete")]
+
+
+def test_admin_port_with_ufw_on_adds_a_rule_per_admin_network(tmp_path):
     set_up(tmp_path)
     out, system = admin_cmd(tmp_path, "port", "443", system=FakeSystem(ufw=True))
-    assert "sudo ufw allow from 192.168.1.0/24 to any port 443 proto tcp" in out
-    assert not system.ran("ufw allow")      # said, not done
+    assert ufw_allows(system) == [
+        f"ufw allow from {n} to any port 443 proto tcp" for n in DEFAULT_SOURCES]
+    # Loopback needs no rule; nothing is opened to everyone.
+    assert not system.ran("from 127.") and not system.ran("from ::1")
+    assert not system.ran("0.0.0.0/0") and not system.ran("Anywhere")
+    assert "Firewall: allowed 10.0.0.0/8 to port 443." in out
+    assert "The admin page is on port 443." in out
+
+
+def test_admin_networks_with_ufw_on_replace_the_old_rules(tmp_path):
+    set_up(tmp_path)
+    out, system = admin_cmd(tmp_path, "networks", "10.8.0.0/24, 192.168.1.0/24",
+                            system=FakeSystem(ufw=True))
+    assert ufw_allows(system) == [
+        "ufw allow from 10.8.0.0/24 to any port 443 proto tcp",
+        "ufw allow from 192.168.1.0/24 to any port 443 proto tcp"]
+    # The rules made for the old networks (the default ones) go.
+    assert system.ran("ufw delete allow") == [
+        f"ufw delete allow from {n} to any port 443 proto tcp"
+        for n in DEFAULT_SOURCES]
+
+
+def test_the_admin_rules_are_idempotent(tmp_path):
+    """The same networks again: no rule is removed, and each is asked for
+    once (ufw skips a rule it already has), so none is duplicated."""
+    set_up(tmp_path)
+    admin_cmd(tmp_path, "networks", "10.8.0.0/24", system=FakeSystem(ufw=True))
+    _, system = admin_cmd(tmp_path, "networks", "10.8.0.0/24",
+                          system=FakeSystem(ufw=True))
+    assert not system.ran("ufw delete")
+    assert ufw_allows(system) == [
+        "ufw allow from 10.8.0.0/24 to any port 443 proto tcp"]
+
+
+def test_a_new_admin_port_moves_the_rules(tmp_path):
+    set_up(tmp_path)
+    admin_cmd(tmp_path, "networks", "10.8.0.0/24")
+    _, system = admin_cmd(tmp_path, "port", "8443", system=FakeSystem(ufw=True))
+    assert system.ran("ufw delete allow") == [
+        "ufw delete allow from 10.8.0.0/24 to any port 443 proto tcp"]
+    assert ufw_allows(system) == [
+        "ufw allow from 10.8.0.0/24 to any port 8443 proto tcp"]
+
+
+def test_admin_port_zero_removes_the_rules_and_adds_none(tmp_path):
+    set_up(tmp_path)
+    admin_cmd(tmp_path, "networks", "10.8.0.0/24")
+    _, system = admin_cmd(tmp_path, "port", "0", system=FakeSystem(ufw=True))
+    assert system.ran("ufw delete allow") == [
+        "ufw delete allow from 10.8.0.0/24 to any port 443 proto tcp"]
+    assert not ufw_allows(system)
+
+
+def test_without_ufw_on_the_admin_rule_is_only_said(tmp_path):
+    set_up(tmp_path)
+    out, system = admin_cmd(tmp_path, "networks", "10.8.0.0/24")
+    assert "ufw is not active, so no firewall rule was added" in out
+    assert "sudo ufw allow from 10.8.0.0/24 to any port 443 proto tcp" in out
+    assert not system.ran("ufw allow") and not system.ran("ufw delete")
+
+
+def test_without_ufw_installed_the_admin_rule_is_only_said(tmp_path, monkeypatch):
+    set_up(tmp_path)
+    monkeypatch.setattr(secretspace_setup.shutil, "which",
+                        lambda name: None if name == "ufw" else "/bin/x")
+    out, system = admin_cmd(tmp_path, "port", "8443", system=FakeSystem(ufw=True))
+    assert "sudo ufw allow from 10.0.0.0/8 to any port 8443 proto tcp" in out
+    assert not system.ran("ufw allow") and not system.ran("ufw status")
+
+
+@pytest.mark.parametrize("everyone", ["0.0.0.0/0", "::/0"])
+def test_the_admin_page_is_never_opened_to_everyone(tmp_path, everyone):
+    set_up(tmp_path)
+    out, system = admin_cmd(tmp_path, "networks", f"10.8.0.0/24,{everyone}",
+                            system=FakeSystem(ufw=True))
+    assert ufw_allows(system) == [
+        "ufw allow from 10.8.0.0/24 to any port 443 proto tcp"]
+    assert not system.ran(f"from {everyone}")
+    assert f"{everyone} in admin_networks is everyone" in out
+
+
+def test_on_windows_the_admin_networks_touch_no_ufw(tmp_path):
+    set_up(tmp_path, platform="windows")
+    _, system = admin_cmd(tmp_path, "networks", "10.8.0.0/24",
+                          platform="windows", system=FakeSystem(ufw=True))
+    assert not system.ran("ufw")
+
+
+def test_the_first_setup_opens_the_admin_port_too(tmp_path):
+    _, system = run_setup(tmp_path, argv=["setup", "--host", "0.0.0.0",
+                                          "--port", "8787"],
+                          system=FakeSystem(ufw=True))
+    assert "ufw allow from 192.168.1.0/24 to any port 8787 proto tcp" in \
+        ufw_allows(system)
+    assert "ufw allow from 192.168.0.0/16 to any port 443 proto tcp" in \
+        ufw_allows(system)
+    # Run again with the same answers: the admin rules are not asked again.
+    _, again = run_setup(tmp_path, argv=["setup", "--keep"],
+                         system=FakeSystem(ufw=True))
+    assert not again.ran("port 443")
+
+
+def test_a_first_setup_for_this_machine_only_opens_nothing(tmp_path):
+    _, system = run_setup(tmp_path, argv=["setup", "--host", "127.0.0.1",
+                                          "--port", "8787"],
+                          system=FakeSystem(ufw=True))
+    assert not system.ran("ufw allow")
 
 
 def test_admin_networks(tmp_path):

@@ -511,6 +511,47 @@ def firewall_linux(run, say, new_networks, port, old_networks, old_port):
             f"{(result.stderr if result else '').strip()}")
 
 
+def admin_ufw_sources(settings):
+    """
+    (networks, port, refused) for the admin page's ufw rules from sync.env:
+    the admin_networks of a page that is on, without the loopback ranges
+    (ufw lets this machine in already). ``refused``: a network that is
+    everyone (/0) -- never a firewall rule.
+    """
+    port = admin_port_of(settings)
+    if not port or settings.get("HOST") == LOCALHOST:
+        return [], 0, []
+    try:
+        networks = secretspace_server.parse_admin_networks(
+            settings.get("ADMIN_NETWORKS", ""))
+    except ValueError:
+        return [], 0, []
+    keep, refused = [], []
+    for network in networks:
+        if network.prefixlen == 0:
+            refused.append(network)
+        elif not network.is_loopback:
+            keep.append(network)
+    return keep, port, refused
+
+
+def firewall_admin_linux(run, say, new_settings, old_settings):
+    """
+    The admin page's port through ufw for each of its admin_networks, the
+    way firewall_linux does it for the sync port: only when ufw is on (else
+    the commands are only said), the rules made for the old port or
+    networks go, and ufw itself skips a rule it already has. Never for
+    everyone.
+    """
+    new, port, refused = admin_ufw_sources(new_settings)
+    old, old_port, _ = admin_ufw_sources(old_settings)
+    for network in refused:
+        say(f"Firewall: {network} in admin_networks is everyone; no rule "
+            f"opens the admin page to it. Name the networks instead.")
+    if new or old:
+        firewall_linux(run, say, new, port, old, old_port)
+
+
 # ---------------------------------------------------------------------------
 # Windows: Task Scheduler and Windows Firewall
 # ---------------------------------------------------------------------------
@@ -736,6 +777,9 @@ def cmd_setup(args, ask=input, say=print, run=_run):
         if changed or allow != old_allow:
             firewall_linux(run, say, new_sources, port, old_sources,
                            int(old_port or 0))
+        if not old_host:
+            # The first setup: the admin page (443 unless set) as well.
+            firewall_admin_linux(run, say, {**current, "HOST": host}, {})
         if changed and not args.defer_restart:
             say(restart_service(run))
     if tls and changed:
@@ -1397,6 +1441,8 @@ def _write_admin_setting(args, say, run, key, value):
         say(firewall_windows(run, fresh["HOST"], fresh["PORT"],
                              list_addresses(run, "windows"), allow or [],
                              admin_port_of(fresh)))
+    else:
+        firewall_admin_linux(run, say, fresh, settings)
     say(restart_server(run, args.platform, args.config_dir, fresh,
                        not args.defer_restart))
     return fresh
@@ -1412,17 +1458,9 @@ def admin_port(args, value, say, run):
         problem = "Use a port from 1 to 65535, or 0 to turn the page off."
     if problem:
         sys.exit(problem)
-    fresh = _write_admin_setting(args, say, run, "ADMIN_PORT", str(port))
-    if not port:
-        say("The admin page is off.")
-        return
-    say(f"The admin page is on port {port}.")
-    if args.platform != "windows" and ufw_active(run):
-        nets = [str(n) for _, n in networks_for(fresh["HOST"],
-                                                list_addresses(run))]
-        say("ufw is on. To reach the page from this machine's networks:")
-        for network in nets or ["<your network>"]:
-            say("    sudo ufw allow " + " ".join(ufw_rule(network, port)))
+    _write_admin_setting(args, say, run, "ADMIN_PORT", str(port))
+    say("The admin page is off." if not port else
+        f"The admin page is on port {port}.")
 
 
 def admin_networks(args, value, say, run):
@@ -1635,6 +1673,8 @@ def helper_dispatch(request, config_dir, platform, run=_run, setup=None,
             return answer(setup_command(["setup", "--keep", "--port", port]),
                           restart)
         return answer(setup_command(["admin", "port", port]), restart)
+    if action == "set-admin-networks":
+        return answer(setup_command(["admin", "networks", args[0]]), restart)
     if action in ("firewall-allow", "firewall-remove"):
         settings = read_settings(os.path.join(config_dir, "sync.env"))
         if "HOST" not in settings or "PORT" not in settings:
