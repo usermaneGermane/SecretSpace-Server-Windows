@@ -2329,8 +2329,13 @@ RELEASE_REPOS = {"linux": "usermaneGermane/SecretSpace-Server-Linux",
 BACKUP_NAME = re.compile(r"secretspace-backup-\d{8}T\d{6}Z\.tar\.gz")
 
 #: The privileged helper: the only actions it takes.
-HELPER_ACTIONS = ("set-port", "firewall-allow", "firewall-remove", "tls-new",
-                  "update", "restart")
+HELPER_ACTIONS = ("set-port", "set-admin-networks", "firewall-allow",
+                  "firewall-remove", "tls-new", "update", "restart")
+#: set-admin-networks: at most this many networks, in at most this many
+#: characters, written with nothing but these (no space, no dash, no letter
+#: past f: nothing a command line could take for an option or a word).
+ADMIN_NETWORKS_MAX = 16
+_ADMIN_NETWORKS_TEXT = re.compile(r"[0-9a-fA-F:./,]{1,1024}")
 #: Linux: its socket (root:secretspace, 0660).
 HELPER_SOCKET = "/run/secretspace-admin/helper.sock"
 #: Windows: the request and reply folders beside the store.
@@ -2346,6 +2351,35 @@ _HOSTNAME = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
                        r"[A-Za-z0-9])?)*")
 
 
+def check_admin_networks(text) -> list:
+    """
+    The networks of a new admin_networks list, "10.0.0.0/8,fd00::/8": at
+    most ADMIN_NETWORKS_MAX IPv4 or IPv6 networks, separated by commas, none
+    of them everyone (/0), each once. ValueError says what is wrong. The
+    helper (set-admin-networks) and the page both check with it.
+    """
+    if not isinstance(text, str) or not _ADMIN_NETWORKS_TEXT.fullmatch(text):
+        raise ValueError("Type IP networks (CIDR) separated by commas, such "
+                         "as 192.168.1.0/24, 10.8.0.0/24.")
+    parts = text.split(",")
+    if len(parts) > ADMIN_NETWORKS_MAX:
+        raise ValueError(f"At most {ADMIN_NETWORKS_MAX} networks.")
+    networks = []
+    for part in parts:
+        if not part:
+            raise ValueError("One of the networks is empty (two commas).")
+        try:
+            network = ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            raise ValueError(f"{part} is not an IP network (CIDR).") from None
+        if network.prefixlen == 0:
+            raise ValueError(f"{part} is every address: not on a LAN page. "
+                             "Name the networks.")
+        if network not in networks:
+            networks.append(network)
+    return networks
+
+
 def check_helper_request(action, args) -> list:
     """
     The helper's allow-list: ``args`` of ``action`` as they are carried
@@ -2354,6 +2388,9 @@ def check_helper_request(action, args) -> list:
 
     - set-port sync|admin N: the sync port (1024-65535) or the admin page's
       (1-65535, 0 = off);
+    - set-admin-networks CIDRS: who may open the admin page, one argument
+      of comma-separated networks (check_admin_networks), as
+      "10.0.0.0/8,192.168.1.0/24";
     - firewall-allow CIDR / firewall-remove CIDR: one IPv4 address or
       network, never everyone (/0);
     - tls-new [HOST]: a new certificate, also for HOST (an IP address or a
@@ -2362,8 +2399,9 @@ def check_helper_request(action, args) -> list:
     """
     if not isinstance(action, str) or action not in HELPER_ACTIONS:
         raise ValueError("That is not an action the helper takes.")
+    longest = 1024 if action == "set-admin-networks" else 253
     if not isinstance(args, list) or len(args) > 2 or \
-            not all(isinstance(a, str) and 0 < len(a) <= 253 for a in args):
+            not all(isinstance(a, str) and 0 < len(a) <= longest for a in args):
         raise ValueError(f"The arguments of {action} are not valid.")
     if action == "set-port":
         if len(args) != 2 or args[0] not in ("sync", "admin") or \
@@ -2376,6 +2414,10 @@ def check_helper_request(action, args) -> list:
             raise ValueError("The admin port must be from 1 to 65535, or 0 "
                              "to turn the page off.")
         return [args[0], str(port)]
+    if action == "set-admin-networks":
+        if len(args) != 1:
+            raise ValueError("set-admin-networks takes one list of networks.")
+        return [",".join(str(n) for n in check_admin_networks(args[0]))]
     if action in ("firewall-allow", "firewall-remove"):
         if len(args) != 1 or not re.fullmatch(r"[0-9./]{7,18}", args[0]):
             raise ValueError(f"{action} takes one IPv4 address or network, "
@@ -3173,6 +3215,8 @@ color:var(--muted)}
 .panel form.row{margin:0;flex:1 1 auto}
 .panel form.row:only-of-type{flex:0 1 auto}
 .panel input:not([size]){max-width:220px}
+.panel form.wide{flex:1 1 100%;min-width:0}
+.panel input.wide{box-sizing:border-box;flex:1 1 100%;width:100%;max-width:none;min-width:0}
 .find{margin:0}
 .find input{width:280px;max-width:100%;min-height:44px;padding:0 16px;
 font-size:14px}
@@ -3908,6 +3952,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             "/admin/logout": self._post_logout,
             "/admin/status/check-update": self._post_check_update,
             "/admin/helper": self._post_helper,
+            "/admin/network/admin-networks": self._post_admin_networks,
             "/admin/accounts/disable": self._post_account,
             "/admin/accounts/enable": self._post_account,
             "/admin/accounts/delete": self._post_account,
@@ -4106,12 +4151,47 @@ class AdminHandler(BaseHTTPRequestHandler):
         back = "/admin/status" if action in ("update", "restart") \
             else "/admin/network"
         try:
+            if action == "set-admin-networks":
+                # Only through Allowed networks, which checks the admin
+                # keeps their own way in.
+                raise ValueError("Change the allowed networks with Allowed "
+                                 "networks….")
             args = check_helper_request(action, args)
         except ValueError as e:
             return self._done(session, f"{e} Nothing was done.", back, True)
         problem = self._reask(session, form.get("password", ""))
         if problem:
             return self._done(session, problem, back, True)
+        return self._call_helper(session, action, args, back)
+
+    def _post_admin_networks(self, session, form, path):
+        """Allowed networks: a new admin_networks list, through the helper
+        (it writes sync.env, the firewall, and restarts the server). Never
+        one without the admin's own address in it."""
+        back = "/admin/network"
+        text = ",".join(part.strip() for part in
+                        str(form.get("networks", "")).strip().split(","))
+        try:
+            networks = check_admin_networks(text)
+        except ValueError as e:
+            return self._done(session, f"{e} Nothing was done.", back, True)
+        if not admin_address_allowed(self.address, networks):
+            return self._done(
+                session, f"You would lock yourself out: your address "
+                f"{self.address} is in none of these networks. Nothing was "
+                "done.", back, True)
+        problem = self._reask(session, form.get("password", ""))
+        if problem:
+            return self._done(session, problem, back, True)
+        listed = ",".join(str(n) for n in networks)
+        self._audit(session, "admin_networks_set", networks=listed)
+        return self._call_helper(session, "set-admin-networks", [listed], back,
+                                 then=" The server restarts now: log in "
+                                      "again in a minute.")
+
+    def _call_helper(self, session, action, args, back, then=""):
+        """Ask the helper (``args`` already checked), audit, say its answer;
+        ``then`` is added to the answer when it is done."""
         try:
             reply = self.state.helper.call({"action": action, "args": args,
                                             "admin": session["name"],
@@ -4123,9 +4203,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         ok = reply.get("ok") is True
         self._audit(session, "admin_helper", action=action, args=args, ok=ok)
         message = str(reply.get("message", "") or "")[:4000]
-        return self._done(session, message or ("Done." if ok else
-                                               "The helper refused."),
-                          back, not ok)
+        message = message or ("Done." if ok else "The helper refused.")
+        return self._done(session, message + (then if ok else ""), back,
+                          not ok)
 
     # -- Accounts ------------------------------------------------------------------
     def _query(self) -> dict:
@@ -4748,9 +4828,9 @@ class AdminHandler(BaseHTTPRequestHandler):
             f"<div><span>Admin page</span><strong>{_e(state.port)}</strong>"
             '</div></div><p class="muted">The admin page answers on ' +
             _e(", ".join(str(n) for n in state.networks)) +
-            " (admin_networks; change it on the server with secretspace-setup "
-            'admin networks).</p><div class="acts">' +
-            _toggle("Change a port…") + "</div>" +
+            ' (admin_networks).</p><div class="acts">' +
+            _toggle("Change a port…") + _toggle("Allowed networks…", 2) +
+            "</div>" +
             _panel("<p>A new sync port: every device must then use the new "
                    "address in Settings → Sync. A new admin page port moves "
                    "this page there (0 turns it off). Both ask for your "
@@ -4771,7 +4851,23 @@ class AdminHandler(BaseHTTPRequestHandler):
                        "Change the admin page port",
                        confirm="Change the admin page's port? This page then "
                                "moves there (0 turns it off)."),
-                   cancel="/admin/network") + "</section>")
+                   cancel="/admin/network") +
+            _panel("<p>Who may open this page: up to "
+                   f"{ADMIN_NETWORKS_MAX} networks, separated by commas. Your "
+                   f"address, <b>{_e(self.address)}</b>, must be in one of "
+                   "them. Saving restarts the server: log in again in a "
+                   "minute. Asks for your password.</p>" +
+                   self._post_form(
+                       session, "/admin/network/admin-networks",
+                       '<input class="wide" name="networks" required '
+                       'autocomplete="off" spellcheck="false" value="' +
+                       _e(", ".join(str(n) for n in state.networks)) +
+                       '" aria-label="Allowed networks, separated by commas">'
+                       + self._password_field(), "Save networks",
+                       confirm="Save the allowed networks? The server "
+                               "restarts; log in again in a minute.",
+                       klass="row wide"),
+                   2, cancel="/admin/network") + "</section>")
         cert = getattr(sync, "tls_cert", None)
         facts = certificate_facts(cert) if cert else {}
         if cert:

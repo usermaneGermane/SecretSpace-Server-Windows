@@ -212,7 +212,7 @@ HTTPS on** in the menu).
 | Sign-up | open or closed, the code | a new code, copy the code, close (or open) sign-up, show the token |
 | Web admins | names, last login | add, change a password, remove (not yourself) |
 | Log | logins, failed logins, every admin action, recent requests | show everything, logins, failed or admin actions; search by name, address or action; download as CSV |
-| Network & HTTPS | the sync port, the page's port, extra firewall addresses, the certificate | change a port, let an address in or out, make a new certificate (every device then needs the new certificate file) |
+| Network & HTTPS | the sync port, the page's port, who may open the page (admin networks), extra firewall addresses, the certificate | change a port, change the allowed networks (5.1.6), let an address in or out, make a new certificate (every device then needs the new certificate file) |
 | Backups | the backups in `C:\ProgramData\SecretSpace Server\backups` | make one now, delete old ones |
 
 Taking a member out of a vault does not change the vault's key — the server
@@ -272,6 +272,15 @@ Both go into `sync.env` (`SECRETSPACE_ADMIN_PORT`,
 `SECRETSPACE_ADMIN_NETWORKS`), the task and the firewall rule, and the
 server restarts.
 
+**Allowed networks (5.1.6).** *Network & HTTPS → Allowed networks…* edits
+the same list on the page: up to 16 networks separated by commas, prefilled
+with the list in use. It asks for your password again and refuses a list
+that leaves out your own address ("You would lock yourself out"), a network
+that is not a CIDR, and everyone (`0.0.0.0/0`, `::/0`). The helper's
+`set-admin-networks` then runs `admin networks` as SYSTEM, which writes
+`sync.env` and the server's task, and restarts the server: log in again in a minute. The change is in the
+admin log (`admin_networks_set`).
+
 **Security:**
 
 - Plain HTML and a little JavaScript from the server itself; no external
@@ -301,6 +310,7 @@ them as the setup's own commands — never a shell:
 | Action | What it does |
 |---|---|
 | `set-port sync N` / `set-port admin N` | the sync port (1024–65535) or the page's (0 = off), then a restart |
+| `set-admin-networks CIDRS` | who may open the page (5.1.6): one argument, up to 16 comma-separated IPv4/IPv6 networks such as `10.0.0.0/8,192.168.1.0/24`, only the characters `0-9 a-f A-F : . / ,`, never everyone (`/0`); runs `admin networks`, then a restart |
 | `firewall-allow CIDR` / `firewall-remove CIDR` | an extra address or network in the firewall rule (never everyone) |
 | `tls-new [HOST]` | a new certificate, also for HOST if given, then a restart |
 | `update` | downloads `SecretSpace-Server-Installer.exe` of the newest release from GitHub, checks it against the SHA-256 in that release's `SHA256SUMS.txt`, and runs it silently |

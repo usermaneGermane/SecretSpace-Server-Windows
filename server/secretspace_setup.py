@@ -1673,6 +1673,8 @@ def helper_dispatch(request, config_dir, platform, run=_run, setup=None,
             return answer(setup_command(["setup", "--keep", "--port", port]),
                           restart)
         return answer(setup_command(["admin", "port", port]), restart)
+    if action == "set-admin-networks":
+        return answer(setup_command(["admin", "networks", args[0]]), restart)
     if action in ("firewall-allow", "firewall-remove"):
         settings = read_settings(os.path.join(config_dir, "sync.env"))
         if "HOST" not in settings or "PORT" not in settings:
