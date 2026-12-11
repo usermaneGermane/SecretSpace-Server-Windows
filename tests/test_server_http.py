@@ -407,7 +407,10 @@ def test_a_refused_upload_is_answered_although_its_body_was_not_read(server):
             answer = b""
             while chunk := s.recv(4096):
                 answer += chunk
-        assert answer.startswith(b"HTTP/1.0 401"), answer[:80]
+        # HTTP/1.1 from 5.1.7: a body too big to read away ends the
+        # connection after the answer, and the answer says so.
+        assert answer.startswith(b"HTTP/1.1 401"), answer[:80]
+        assert b"Connection: close" in answer
 
 
 def test_a_refused_push_leaves_the_stored_vault_alone(server):
