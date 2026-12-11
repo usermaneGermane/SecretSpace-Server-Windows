@@ -43,6 +43,19 @@ have their own repositories:
 | **SecretSpace-Server-Windows** (this one) | the server for Windows |
 | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | the same server for Linux, run by systemd |
 
+## New in 5.1.7: one connection per sync
+
+The server keeps a connection open between requests (HTTP/1.1 keep-alive),
+so an app syncs over one connection with one TLS handshake instead of one
+per request. SecretSpace 5.1.4 for Windows and Linux uses it: on 464 entries
+in four vaults over a 40 ms round trip, a sync with nothing to do went from
+1.9 s to 0.7 s. Every answer carries its length, a connection idle for 30 s
+is closed, at most 64 connections are kept open at once (beyond that each
+answer closes its connection, as before), and an app that opens a new
+connection for every request — every app before 5.1.4, the Android and
+iPhone apps — works exactly as before. Nothing changes in the API, the
+store or the settings; the admin web page is unchanged.
+
 ## Before you start
 
 You need:

@@ -1721,8 +1721,99 @@ def check_vault_blob(raw: bytes, vault_id: str, generation: int = None) -> int:
     return FORMAT_NOW if raw[:4] == _VAULT_MAGIC else FORMAT_OLD
 
 
+#: Keep-alive (5.1.7). How long a connection may wait, idle, for its next
+#: request (and a new one for its first) before the server closes it, so an
+#: app that keeps its connection open between requests never holds a thread
+#: for longer than this once it stops talking.
+KEEPALIVE_IDLE_SECONDS = 30
+
+#: At most this many connections are kept open between requests at once.
+#: Beyond it every answer says "Connection: close" and the connection ends
+#: after that one request, as before 5.1.7, so one client opening many
+#: connections cannot keep many threads waiting. Each thread waits at most
+#: KEEPALIVE_IDLE_SECONDS.
+MAX_KEEPALIVE_CONNECTIONS = 64
+
+#: A request body the server answered without reading (a refusal before the
+#: body was needed) is read away before the answer when it is at most this
+#: big, so the connection stays usable; a larger one ends the connection.
+KEEPALIVE_DRAIN_BYTES = 64 * 1024
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "SecretSpaceSync/2"
+
+    # HTTP/1.1 (5.1.7): a connection carries many requests, so a sync is one
+    # TLS handshake rather than one per request. Every answer has a
+    # Content-Length (_send; send_error closes the connection), every
+    # request body is read or the connection closed (end_headers), an idle
+    # connection ends after KEEPALIVE_IDLE_SECONDS, and "Connection: close"
+    # from a client is honoured. An app that does not reuse connections
+    # (5.0/5.1) works as before: it closes after each answer.
+    protocol_version = "HTTP/1.1"
+    idle_seconds = KEEPALIVE_IDLE_SECONDS
+
+    # -- keep-alive -----------------------------------------------------------
+    def handle_one_request(self):
+        # The wait for a request line is the idle wait: bounded. Reading a
+        # body and writing the answer run without a timeout, as before.
+        self._body_left = 0
+        self._said_close = False
+        try:
+            self.connection.settimeout(self.idle_seconds)
+        except OSError:
+            self.close_connection = True
+            return
+        super().handle_one_request()
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        try:
+            self.connection.settimeout(None)
+        except OSError:
+            self.close_connection = True
+        if self.headers.get("Transfer-Encoding"):
+            # Never sent by a SecretSpace app: no body length to go by, so
+            # the connection cannot carry another request after this one.
+            self.close_connection = True
+        try:
+            self._body_left = max(0, int(self.headers.get("Content-Length", 0)))
+        except ValueError:
+            self._body_left = 0
+            self.close_connection = True
+        if getattr(self.server, "open_connections", 0) >                 MAX_KEEPALIVE_CONNECTIONS:
+            self.close_connection = True
+        return True
+
+    def _read_exact(self, length: int) -> bytes:
+        """The request body (``length`` bytes); counted, so end_headers knows
+        whether any of it is left unread."""
+        data = self.rfile.read(length)
+        self._body_left = max(0, getattr(self, "_body_left", 0) - len(data))
+        return data
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == "connection" and value.lower() == "close":
+            self._said_close = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        left = getattr(self, "_body_left", 0)
+        if left and not self.close_connection:
+            # Answered without reading the body: read it away now (a small
+            # one), or end the connection after this answer -- left in the
+            # stream it would be taken for the next request.
+            if left <= KEEPALIVE_DRAIN_BYTES:
+                try:
+                    self._read_exact(left)
+                except OSError:
+                    pass
+            if self._body_left:
+                self.close_connection = True
+        if self.close_connection and not getattr(self, "_said_close", False)                 and self.request_version == "HTTP/1.1":
+            self.send_header("Connection", "close")
+        super().end_headers()
 
     # -- plumbing ---------------------------------------------------------
     def _send(self, status: int, payload: dict) -> None:
@@ -1751,6 +1842,12 @@ class Handler(BaseHTTPRequestHandler):
         recent = getattr(self.server, "recent_log", None)
         if recent is not None:
             recent.append(utc_now() + " " + line)
+
+    def log_error(self, fmt, *args):
+        # An idle connection ending (KEEPALIVE_IDLE_SECONDS) is not an error.
+        if fmt.startswith("Request timed out"):
+            return
+        super().log_error(fmt, *args)
 
     def log_request(self, code="-", size="-"):
         """The standard access line, with the query string cut out."""
@@ -1895,7 +1992,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(413, "That is far larger than a vault.")
             return None
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(self._read_exact(length).decode("utf-8"))
         except Exception:
             self._error(400, "Body must be JSON.")
             return None
@@ -1915,7 +2012,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(413, "That is far larger than a vault.")
 
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(self._read_exact(length).decode("utf-8"))
             blob = payload["blob"].encode("ascii")
         except Exception:
             return self._error(400, "Body must be JSON: {\"blob\": \"<base64>\"}")
@@ -5202,8 +5299,20 @@ class SyncServer(ThreadingHTTPServer):
         self.started_at = utc_now()
         self.started = time.time()
         self.recent_log = collections.deque(maxlen=RECENT_LOG_LINES)
+        # Connections open now (MAX_KEEPALIVE_CONNECTIONS).
+        self.open_connections = 0
+        self._open_lock = threading.Lock()
 
     def finish_request(self, request, client_address):
+        with self._open_lock:
+            self.open_connections += 1
+        try:
+            self._finish_request(request, client_address)
+        finally:
+            with self._open_lock:
+                self.open_connections -= 1
+
+    def _finish_request(self, request, client_address):
         if self.ssl_context is not None:
             request.settimeout(TLS_HANDSHAKE_SECONDS)
             try:
