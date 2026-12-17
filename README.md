@@ -43,6 +43,25 @@ have their own repositories:
 | **SecretSpace-Server-Windows** (this one) | the server for Windows |
 | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | the same server for Linux, run by systemd |
 
+## New in 5.1.8: the admin page redesigned
+
+The admin web page has a new look: a compact menu in sentence case (on a
+phone, a top bar with a *Menu*), names in bold, and plain words instead of
+machine values ("Today 15:25", "18 KB"; the exact time stays in a tooltip).
+**Status** opens with one health panel, titled "Everything is running" or
+the first problem, with a check each for sync, HTTPS and its certificate,
+the last backup and the disk (a problem above 85% full); then the server's
+facts and small counts that lead to their pages. **Accounts**, **Web
+admins**, **Vaults** and **Backups** are lists with a ⋯ menu on each row
+(Disable and Delete moved there; their confirmations are unchanged), and a
+badge only for an exception: "Not post-quantum yet", "Disabled". Vaults show
+their owner, whom they are shared with, their size and last change, and can
+be searched. The **Log** groups its events by day, marks only failures, and
+folds the raw web requests away. **Network and HTTPS** has four cards, with
+the admin networks and firewall sources as chips. What the page does is the
+same: every form, password check, CSRF and Origin check and security header
+is as before, and nothing changes in the API, the store or the settings.
+
 ## New in 5.1.7: one connection per sync
 
 The server keeps a connection open between requests (HTTP/1.1 keep-alive),
@@ -219,46 +238,42 @@ HTTPS on** in the menu).
 
 | Page | Shows | Does |
 |---|---|---|
-| Status | version, uptime, platform, disk, store size, accounts and vaults, the HTTPS certificate (expiry, SHA-256), the ports, the oldest apps served, whether an update is out (only when you ask) | check for an update, update, restart |
-| Accounts | name, created, last login, vaults, size, disabled, post-quantum keys | find by name, disable, enable, delete (refused while it is the only owner of a vault others are in) |
-| Vaults | your own label for it, its short id, owners, members and roles, key generation, all post-quantum or not, size, last change — not the name, which is encrypted on the devices | label it, take a member out, delete a vault (kept in `_v2\deleted`) |
+| Status | one health panel (sync running since when, HTTPS and the certificate's expiry, the last backup, disk use), then the version and whether an update is out (only when you ask), platform, ports, the apps served, store size, admin networks, and counts of accounts, vaults and backups | check for an update, update, restart |
+| Accounts | name, vaults, last login, since when; a badge only for Disabled (and by whom) or Not post-quantum yet | find by name, disable, enable, delete (refused while it is the only owner of a vault others are in) |
+| Vaults | your own label for it, its short id, its owner, whom it is shared with (and their roles), size, last change, a badge when a key is not post-quantum yet — not the name, which is encrypted on the devices | find by label, id or member, label it, take a member out, delete a vault (kept in `_v2\deleted`) |
 | Sign-up | open or closed, the code | a new code, copy the code, close (or open) sign-up, show the token |
 | Web admins | names, last login | add, change a password, remove (not yourself) |
-| Log | logins, failed logins, every admin action, recent requests | show everything, logins, failed or admin actions; search by name, address or action; download as CSV |
-| Network & HTTPS | the sync port, the page's port, who may open the page (admin networks), extra firewall addresses, the certificate | change a port, change the allowed networks (5.1.6), let an address in or out, make a new certificate (every device then needs the new certificate file) |
+| Log | sign-ins, failed logins, every admin action, by day; the last 50 web requests, folded | show everything, sign-ins, failed or admin actions; search by name, address or action; download as CSV |
+| Network and HTTPS | the sync port, the page's port, the certificate (expiry, names, SHA-256), who may open the page (admin networks), extra firewall addresses | change a port, change who may open the page (5.1.6), let an address in or out, make a new certificate (every device then needs the new certificate file) |
 | Backups | the backups in `C:\ProgramData\SecretSpace Server\backups` | make one now, delete old ones |
 
 Taking a member out of a vault does not change the vault's key — the server
 cannot — so an owner should give the vault a new key from a device after it.
 
 **Vault labels (5.1.5).** A vault's name is encrypted on the devices, so the
-page cannot show it. Instead, *Label…* on a vault's card lets a web admin
+page cannot show it. Instead, *Label…* on a vault's row lets a web admin
 give it a label of their own (for example "Family"), up to 40 characters,
-which becomes the card's heading; the vault's short id stays beside it. To
+shown in bold on its row; the vault's short id stays beside it. To
 tell which vault is which, compare that short id with the one each app shows
 in the vault's settings. A label is kept in `_v2\admin_labels.json`, is
 seen only on the admin page and in its log, and is never sent to the apps or
 through the sync API. Saving an empty label takes it away; a deleted vault
 loses its label.
 
-**How it looks (5.1.4).** The menu is on the left, its pages in groups
+**How it looks (5.1.8).** The menu is on the left, its pages in groups
 (Overview: Status, Log; People: Accounts, Sign-up, Web admins; Data:
-Vaults, Backups; System: Network & HTTPS), under a card with the server's
-address, state and version; your name and Log out are at its foot. Status
-opens with four tiles (accounts, vaults, free disk, and the time left on
-the HTTPS certificate, red from 30 days before it runs out), then "This
-server" and "Update and restart" side by side. **5.1.4** gives every other
-page the same look: Accounts is a list (initial, name, Active or Disabled,
-vaults, size and last login, post-quantum or classic keys) with a search
-box, Vaults are cards (members and their roles, size, key generation,
-last change), the Log has filter buttons and a search, Network & HTTPS
-shows the ports, the certificate and the firewall sources side by side, and
-Backups opens with three tiles (last backup, how many, space used). What
-deletes or changes something opens a small panel under its row first, with
-the confirmation in it; every page works without JavaScript (the page's
-own small script only adds Copy code and closes a panel without a
-reload). The login page is the lock, the server's name and its address.
-On a phone the menu sits on top. Like the SecretSpace apps in their dark look: the
+Vaults, Backups; System: Network and HTTPS), under the server's name,
+address and version; your name and Log out are at its foot. On a phone a
+top bar shows the page's name and a *Menu* that opens the same menu. Status
+opens with its health panel; Accounts, Web admins, Vaults and Backups are
+lists whose rows have a ⋯ menu for what changes or deletes something; the
+Log is grouped by day. Times are in words ("Today 15:25", "3 Dec"), with
+the exact time in the tooltip, and sizes in KB, MB or GB. What deletes or
+changes something opens a small panel under its row first, with the
+confirmation in it; every page works without JavaScript (the page's own
+small script only adds Copy code and closes a menu or a panel without a
+reload). The login page is a green shield, *Log in*, the server's address
+and, should you forget the password, the command to type on the server. Like the SecretSpace apps in their dark look: the
 same near-black window and cards, the same green for the one main button of
 a page and for the page you are on, red for what deletes or refuses, and the
 apps' typeface, Manrope. Every colour is one of the apps' own (`theme.py`)
@@ -285,8 +300,10 @@ Both go into `sync.env` (`SECRETSPACE_ADMIN_PORT`,
 `SECRETSPACE_ADMIN_NETWORKS`), the task and the firewall rule, and the
 server restarts.
 
-**Allowed networks (5.1.6).** *Network & HTTPS → Allowed networks…* edits
-the same list on the page: up to 16 networks separated by commas, prefilled
+**Allowed networks (5.1.6).** *Network and HTTPS → Who may open this
+page* edits the same list on the page: from 5.1.8 one chip per network,
+whose × takes it out (the one your own address is in has none), and *Add
+a network…* for the whole list, up to 16 networks separated by commas, prefilled
 with the list in use. It asks for your password again and refuses a list
 that leaves out your own address ("You would lock yourself out"), a network
 that is not a CIDR, and everyone (`0.0.0.0/0`, `::/0`). The helper's
