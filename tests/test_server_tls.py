@@ -130,13 +130,11 @@ def test_tls_older_than_1_2_is_refused(https_server):
 
 
 def test_the_api_works_over_https(https_server):
-    """The 2.x route with the token, as an app would use it."""
     request = urllib.request.Request(
-        f"https://127.0.0.1:{https_server.port}/vault/alice/meta",
-        headers={"Authorization": f"Bearer {TOKEN}"})
+        f"https://127.0.0.1:{https_server.port}/v2/prelogin/alice")
     with urllib.request.urlopen(request, context=pinned(https_server.cert),
                                 timeout=5) as reply:
-        assert json.loads(reply.read())["revision"] == 0
+        assert json.loads(reply.read())["username"] == "alice"
 
 
 @pytest.mark.parametrize("flags,environ,expected", [
@@ -418,7 +416,7 @@ def test_a_half_made_certificate_is_cleaned_up(set_up, monkeypatch):
 def test_every_answer_arrives_whole_when_the_connection_ends(https_server):
     """
     Each request on its own connection, with a body the server does not
-    read (it refuses the token first): over plain HTTP the server ends a
+    read (it refuses the login first): over plain HTTP the server ends a
     connection with a graceful half-close, and over TLS it must too -- an
     abrupt close with unread data turns into a reset, and the answer it had
     already sent can be lost on the way (seen in CI: IncompleteRead).
@@ -430,7 +428,7 @@ def test_every_answer_arrives_whole_when_the_connection_ends(https_server):
         conn = http.client.HTTPSConnection("127.0.0.1", https_server.port,
                                            context=context, timeout=5)
         try:
-            conn.request("PUT", "/vault/alice", body=body,
+            conn.request("PUT", "/v2/me/keyset", body=body,
                          headers={"Authorization": "Bearer wrong-token",
                                   "Content-Type": "application/json"})
             reply = conn.getresponse()
@@ -456,7 +454,7 @@ def test_every_answer_arrives_whole_over_plain_http_too(tmp_path):
             conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1],
                                               timeout=5)
             try:
-                conn.request("PUT", "/vault/alice", body=body,
+                conn.request("PUT", "/v2/me/keyset", body=body,
                              headers={"Authorization": "Bearer wrong-token"})
                 reply = conn.getresponse()
                 assert reply.status == 401

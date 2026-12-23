@@ -13,9 +13,10 @@ refuses a write that was computed against an older revision. That refusal is
 the whole point. Without it, two PCs that both edited offline would silently
 overwrite each other; with it, the second one is told to merge first.
 
-Two APIs side by side: /vault/<user> with one shared token for SecretSpace
-2.x clients, and /v2/ with accounts and sessions for SecretSpace 3 (see the
-API v2 section below).
+The API is /v2/: accounts and sessions, for SecretSpace 3 and later (see the
+API v2 section below). The routes of SecretSpace 2.x (/vault/<user>, one token
+shared by everyone) are gone since 5.1.9 and answer 410; the files they stored
+are kept.
 
 Standard library only, so it runs on any box with Python 3 and nothing to
 install. See README.md for deployment.
@@ -56,9 +57,8 @@ MAX_BODY = 8 * 1024 * 1024
 #: the client's archive: getting it wrong should cost a restore, not a vault.
 HISTORY_LIMIT = 20
 
-#: A 2.x vault blob is base64 of marker||header||salt||nonce||ct, or the
-#: older salt||nonce||ct. Below this it cannot be either, so it is a
-#: misdirected request rather than a vault.
+#: A vault blob is base64 of marker||...||nonce||ct. Below this it cannot be
+#: one, so it is a misdirected request rather than a vault.
 MIN_BLOB_BYTES = 28
 
 #: Same rule the client applies, because these become directory names.
@@ -127,6 +127,15 @@ def refused_client(header) -> str:
     return (f"This server needs SecretSpace {least} or newer on this device. "
             f"Update SecretSpace to {least} or newer, then sync again. "
             "Nothing was changed.")
+
+
+#: What /vault/... answers (410) from 5.1.9, whoever asks and whatever for:
+#: the routes of SecretSpace 2.x, which one shared token opened. The files
+#: they stored stay in the store, one folder per name, beside _v2.
+GONE_2X = ("This server no longer syncs SecretSpace 2.x vaults: it needs an "
+           "account, which SecretSpace 3 or newer has. Install SecretSpace "
+           f"{MIN_CLIENT['windows']} or newer, make an account and import "
+           "this vault. Nothing was changed.")
 
 # The project was called PassMan until November 2026. These are the names
 # from then. They are only ever READ -- from a settings file written by an
@@ -278,17 +287,17 @@ class Store:
 # SecretSpace 3 accounts: API v2
 # ===========================================================================
 #
-# Everything above serves 2.x clients: one blob per username, one shared
-# token. 3.0 clients get accounts instead. The server still never sees a
-# master password, a Secret Key or a vault key:
+# The server never sees a master password, a Secret Key or a vault key:
 #
 # - an account is the client's Login Key (hashed here), its public key, and
 #   its keyset and recovery copy, both sealed on the device;
-# - a vault is a blob exactly like a 2.x one, kept by the same Store with the
-#   same revision / If-Match / history rules, plus who may use it.
+# - a vault is a blob kept by the Store above, with its revision, If-Match
+#   and history rules, plus who may use it.
 #
-# It all lives in <store>/_v2/. A 2.x username cannot start with "_", so no
-# 2.x vault folder can ever collide with it.
+# It all lives in <store>/_v2/. The folders beside it, <store>/<user>/, are
+# vaults of SecretSpace 2.x, synced here before 5.1.9: nothing reads, changes
+# or deletes them any more (a backup made on the admin page includes them). A
+# 2.x username cannot start with "_", so none can collide with _v2.
 
 V2_DIR = "_v2"
 
@@ -1784,7 +1793,18 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         if getattr(self.server, "open_connections", 0) >                 MAX_KEEPALIVE_CONNECTIONS:
             self.close_connection = True
+        if self._is_2x():
+            # Here and not in each do_...: one answer for every method, given
+            # before the token, the app's version or the store is looked at,
+            # so it says nothing about any of them.
+            self._error(410, GONE_2X)
+            return False                # answered; the connection carries on
         return True
+
+    def _is_2x(self) -> bool:
+        """A route of SecretSpace 2.x: /vault and everything under it."""
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+        return parts[:1] == ["vault"]
 
     def _read_exact(self, length: int) -> bytes:
         """The request body (``length`` bytes); counted, so end_headers knows
@@ -1823,7 +1843,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _error(self, status: int, message: str) -> None:
         self._send(status, {"error": message})
@@ -1856,7 +1877,8 @@ class Handler(BaseHTTPRequestHandler):
         line = re.sub(r"\?\S*", "", self.requestline, count=1)
         self.log_message('"%s" %s %s', line, str(code), str(size))
 
-    def _authorised(self) -> bool:
+    def _has_token(self) -> bool:
+        """The server's token, the sign-up code until an admin sets one."""
         header = self.headers.get("Authorization", "")
         prefix = "Bearer "
         if not header.startswith(prefix):
@@ -1864,17 +1886,6 @@ class Handler(BaseHTTPRequestHandler):
         # Constant-time: a timing oracle on the token would let it be guessed
         # byte by byte by anyone who can reach the port.
         return hmac.compare_digest(header[len(prefix):], self.server.token)
-
-    def _user_from_path(self):
-        """Parse /vault/<user>[/meta] and reject anything else."""
-        parts = [p for p in self.path.split("?")[0].split("/") if p]
-        if not parts or parts[0] != "vault" or not 2 <= len(parts) <= 3:
-            return None, None
-        user = parts[1]
-        tail = parts[2] if len(parts) > 2 else ""
-        if not valid_username(user) or tail not in ("", "meta"):
-            return None, None
-        return user, tail
 
     def _refused(self) -> bool:
         """Answer an app that is too old (426), before anything else."""
@@ -1886,6 +1897,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes -----------------------------------------------------------
     def do_GET(self):
         if self.path.split("?")[0] == "/health":
+            # "api" lost its 1 (the 2.x routes) in 5.1.9.
             # "features" lets a 3.0 client say "this server is too old for
             # that" instead of failing half-way: "vaults" = several vaults
             # per account (2.0.0-alpha.2).
@@ -1913,7 +1925,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "service": SERVICE_NAME,
                                     "version": SERVER_VERSION,
                                     "min_client": MIN_CLIENT,
-                                    "api": [1, 2],
+                                    "api": [2],
                                     "features": ["vaults", "sharing",
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
@@ -1925,34 +1937,21 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self._is_v2():
             return self._v2("GET")
-
-        if not self._authorised():
-            return self._error(401, "Bad or missing token.")
-
-        user, tail = self._user_from_path()
-        if user is None:
-            return self._error(404, "No such endpoint.")
-        return self._send_blob(self.server.store, user, tail)
+        return self._error(404, "No such endpoint.")
 
     def do_PUT(self):
         if self._refused():
             return None
         if self._is_v2():
             return self._v2("PUT")
-        if not self._authorised():
-            return self._error(401, "Bad or missing token.")
-
-        user, tail = self._user_from_path()
-        if user is None or tail:
-            return self._error(404, "No such endpoint.")
-        return self._store_blob(self.server.store, user)
+        return self._error(404, "No such endpoint.")
 
     def do_POST(self):
         if self._refused():
             return None
         if self._is_v2():
             return self._v2("POST")
-        # 2.x never used POST: answer as before, when there was no do_POST.
+        # Only /v2/ takes POST and DELETE.
         self.send_error(501, "Unsupported method ('POST')")
 
     def do_DELETE(self):
@@ -1960,10 +1959,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if self._is_v2():
             return self._v2("DELETE")
-        # Nor DELETE: a 2.x vault is never removed over the network.
         self.send_error(501, "Unsupported method ('DELETE')")
 
-    # -- one blob, for 2.x users and v2 vaults alike ------------------------
+    # -- one blob -------------------------------------------------------------
     def _send_blob(self, store, name, tail):
         meta = store.meta(name)
         if tail == "meta":
@@ -2084,7 +2082,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @property
     def accounts(self) -> AccountStore:
-        # Made on first use from the 2.x store, so a server set up in code
+        # Made on first use from the store, so a server set up in code
         # (the tests, the clients' test copies) gets v2 without extra wiring.
         found = getattr(self.server, "accounts", None)
         if found is None:
@@ -2147,8 +2145,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, done)
         if route == ("POST", "accounts", 1):
             # The sign-up code: the one an admin set, else the server's token
-            # (whoever was given it may make an account here, as whoever has
-            # it may sync a 2.x vault).
+            # (whoever was given it may make an account here).
             signup = accounts.signup()
             if signup is not None and not signup["open"]:
                 return self._error(403, "Sign-up is closed on this server. "
@@ -2158,7 +2155,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(given.encode("utf-8"),
                                            signup["code"].encode("utf-8")):
                     return self._error(401, "Bad or missing sign-up code.")
-            elif not self._authorised():
+            elif not self._has_token():
                 return self._error(401, "Bad or missing sign-up code (the "
                                         "server's token).")
             body = self._read_body()
@@ -4892,12 +4889,13 @@ class AdminHandler(BaseHTTPRequestHandler):
                 f'<span class="lamp {look}" aria-hidden="true"></span>'
                 f'<h2>{_e(title)}</h2><div class="acts">{buttons}</div></div>'
                 f'<p class="muted state">{text}</p></section>')
-        body += ('<section class="card"><h2>Server token</h2><p class="muted">'
-                 "Older apps (2.x) join and sync with it. It stays hidden "
-                 "until you type your password.</p>")
-        body += self._post_form(session, "/admin/signup/token",
-                                self._password_field(), "Show the token")
-        body += "</section>"
+        if signup is None:              # else the token opens nothing
+            body += ('<section class="card"><h2>Server token</h2>'
+                     '<p class="muted">The sign-up code for now. It stays '
+                     "hidden until you type your password.</p>")
+            body += self._post_form(session, "/admin/signup/token",
+                                    self._password_field(), "Show the token")
+            body += "</section>"
         return self._page("Sign-up", body, session, "signup",
                           sub="Who may make an account on this server.")
 
@@ -4916,6 +4914,10 @@ class AdminHandler(BaseHTTPRequestHandler):
         problem = self._reask(session, form.get("password", ""))
         if problem:
             return self._done(session, problem, "/admin/signup", True)
+        if self.state.accounts.signup() is not None:
+            return self._done(session, "The server's token is not used any "
+                                       "more: sign-up has its own code, or "
+                                       "is closed.", "/admin/signup", True)
         self._audit(session, "admin_token_shown")
         return self._done(session, "The server's token: " +
                           str(self.state.sync.token), "/admin/signup")
@@ -5543,7 +5545,8 @@ def start_admin(httpd, args) -> None:
 
 def load_token(args) -> str:
     """
-    The shared secret, from --token-file, $SECRETSPACE_TOKEN, or server/token.
+    The token, from --token-file, $SECRETSPACE_TOKEN, or server/token: the
+    sign-up code for new accounts until an admin sets one on the admin page.
 
     Deliberately not a command-line --token: arguments are visible in `ps` to
     every user on the box.
@@ -5571,8 +5574,8 @@ def load_token(args) -> str:
     sys.exit("No token. Create one with:\n"
              "    python3 -c \"import secrets;print(secrets.token_urlsafe(32))\""
              " > server/token\n"
-             "then chmod 600 server/token, and give the same value to the "
-             "client.")
+             "then chmod 600 server/token. It is the sign-up code for new "
+             "accounts.")
 
 
 def parse_port(value: str, source: str) -> int:
@@ -5828,7 +5831,8 @@ def main(argv=None):
                              f"else {DEFAULT_PORT})")
     parser.add_argument("--store", default=os.path.join(here, "store"),
                         help="directory for the encrypted blobs")
-    parser.add_argument("--token-file", help="file holding the shared token")
+    parser.add_argument("--token-file", help="file holding the token (the sign-up "
+                        "code until an admin sets one)")
     parser.add_argument("--cert", help="TLS certificate, PEM (enables HTTPS; "
                         "default: $SECRETSPACE_CERT, which the setup's `tls` "
                         "command writes)")
@@ -5891,7 +5895,7 @@ def main(argv=None):
     print(f"Vault store: {httpd.store.root}")
     if scheme == "http" and args.host not in ("127.0.0.1", "localhost"):
         print("NOTE: plain HTTP on a network address. Vaults are encrypted "
-              "either way, but the sync token travels in the clear -- fine on "
+              "either way, but logins travel in the clear -- fine on "
               "a home network or VPN you trust; the setup's `tls` command "
               "turns HTTPS on.")
     sys.stdout.flush()

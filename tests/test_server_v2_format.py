@@ -19,7 +19,7 @@ import struct
 
 import pytest
 
-from test_server_http import TOKEN, VAULT_1, server  # noqa: F401  (fixture)
+from test_server_http import TOKEN, VAULT_1, VAULT_ID, server  # noqa: F401  (fixture)
 from test_server_v2 import (Account, alice, b64, keyset_blob,  # noqa: F401
                             put_vault, session_for, signup, vault_blob)
 from test_server_v2 import login
@@ -305,28 +305,28 @@ def test_an_unconverted_vault_still_takes_any_member(server, team):
 # --- the names from before the rename are still read ------------------------------
 
 def test_the_old_key_generation_header_is_still_read(server):
-    status, _, _ = server.push("alice", VAULT_1,
+    status, _, _ = server.push(VAULT_1,
                                **{"X-PassMan-Key-Generation": "3"})
     assert status == 200
-    assert server.store.meta("alice")["key_generation"] == 3
+    assert server.blobs.meta(VAULT_ID)["key_generation"] == 3
 
 
 def test_the_current_header_wins_over_the_old_one(server):
-    status, _, _ = server.push("alice", VAULT_1,
+    status, _, _ = server.push(VAULT_1,
                                **{"X-SecretSpace-Key-Generation": "5",
                                   "X-PassMan-Key-Generation": "3"})
     assert status == 200
-    assert server.store.meta("alice")["key_generation"] == 5
+    assert server.blobs.meta(VAULT_ID)["key_generation"] == 5
 
 
 def test_the_old_drop_history_header_is_still_read(server):
-    server.push("alice", VAULT_1)
-    server.push("alice", VAULT_1, if_match="1")
-    assert server.history("alice") != []
-    status, _, _ = server.push("alice", VAULT_1, if_match="2",
+    server.push(VAULT_1)
+    server.push(VAULT_1, if_match="1")
+    assert server.history() != []
+    status, _, _ = server.push(VAULT_1, if_match="2",
                                **{"X-PassMan-Drop-History": "1"})
     assert status == 200
-    assert server.history("alice") == []
+    assert server.history() == []
 
 
 @pytest.mark.parametrize("prefix", ["SECRETSPACE_", "PASSMAN_"])

@@ -12,7 +12,7 @@ import json
 import pytest
 
 # First: it puts server/ on the path, and brings the running-server fixture.
-from test_server_http import TOKEN, VAULT_1, server  # noqa: F401  (fixture)
+from test_server_http import TOKEN, server  # noqa: F401  (fixture)
 from test_server_v2 import (Account, alice, b64, put_vault,  # noqa: F401
                             session_for, signup, vault_blob, hybrid_wrap,
                             key_sig, key_sig_pq)
@@ -240,7 +240,7 @@ def test_a_new_vault_refuses_another_vaults_file(server, alice):
 def test_a_new_vault_refuses_a_file_that_is_not_pmv3(server, alice):
     session = session_for(server, alice)
     view, _ = made(server, session)
-    for blob in (b64(b"PMV2" + os.urandom(80)), VAULT_1):
+    for blob in (b64(b"PMV2" + os.urandom(80)), b64(os.urandom(92))):
         status, _, body = put_vault(server, session, view["id"], blob, "0")
         assert status == 400 and "not a SecretSpace vault" in body["error"]
 
@@ -442,16 +442,7 @@ def test_delete_needs_a_session(server, alice):
     assert os.path.isdir(vault_dir(server, view["id"]))
 
 
-@pytest.mark.parametrize("path", ["/vault/alice", "/vault/alice/meta", "/health",
-                                  "/nowhere"])
-def test_delete_outside_v2_is_not_implemented(server, path):
-    server.push("alice", VAULT_1)
-    status, _, _ = server.request("DELETE", path)
-    assert status == 501
-    assert server.pull("alice")[0] == 200
-
-
-# --- older data and 2.x --------------------------------------------------------
+# --- older data --------------------------------------------------------
 
 def test_an_account_from_alpha_1_has_no_vault_list_and_still_works(server, alice):
     path = os.path.join(server.store.root, "_v2", "accounts", "alice.json")
@@ -470,16 +461,3 @@ def test_an_account_from_alpha_1_has_no_vault_list_and_still_works(server, alice
     assert server.request("DELETE", f"/v2/vaults/{view['id']}",
                           token=session)[0] == 200
     assert [v["id"] for v in me(server, session)["vaults"]] == [alice.vault]
-
-
-def test_2x_vaults_are_unaffected_by_v2_vaults(server, alice):
-    session = session_for(server, alice)
-    view, _ = made(server, session)
-    assert put_vault(server, session, view["id"], vault_blob(view["id"]),
-                     "0")[0] == 200
-    status, _, meta = server.push("alice", VAULT_1, if_match="0")
-    assert status == 200 and meta["revision"] == 1
-    status, _, body = server.pull("alice")
-    assert status == 200 and body["blob"] == VAULT_1
-    server.request("DELETE", f"/v2/vaults/{view['id']}", token=session)
-    assert server.pull("alice")[2]["blob"] == VAULT_1

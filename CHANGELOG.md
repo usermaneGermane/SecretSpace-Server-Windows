@@ -2,6 +2,21 @@
 
 Every released version of SecretSpace-Server-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [5.1.9](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.1.9) - 2026-12-24
+
+### New in 5.1.9: the old 2.x sync is gone
+
+Only people who still use a SecretSpace **2.x** app are affected.
+
+- **SecretSpace 2.x apps can no longer sync with this server** (Windows 2.x, Linux 0.x: one vault per user, one token shared by everyone). They get a message that says so. 2.x was replaced by accounts in SecretSpace 3 and is no longer developed.
+- **Why:** with that one token anyone could read, overwrite or probe every 2.x vault on the server, encrypted as they were. No current app uses it.
+- **Nothing is deleted.** Old 2.x vaults stay in `C:\ProgramData\SecretSpace Server\store\<name>\` on the server, with their history, and in the server's backups. The vaults in the apps are not touched.
+- **The token stays, as the sign-up code** for new accounts, until an admin makes another code or closes sign-up on the admin page. The setup, the admin page and the README now call it that, and say so when it opens nothing. Devices that already sync never need it.
+
+For developers: `/vault/...` answers **410** to every request alike, and `/health` says `"api": [2]`. Releases are now made by GitHub when a version bump is merged.
+
+*Works with:* Every 5.x app (Windows, Linux, Android, iPhone), as before. Nothing to do on the devices.
+
 ## [5.1.8](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.1.8) - 2026-12-17
 
 ### New in 5.1.8: the admin page redesigned
