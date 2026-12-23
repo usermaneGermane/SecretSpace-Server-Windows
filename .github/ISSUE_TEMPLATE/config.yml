@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://github.com/usermaneGermane/SecretSpace-Server-Windows/discussions
+    about: Ask questions and discuss ideas in this repository's Discussions.
+  - name: Report a security problem
+    url: https://github.com/usermaneGermane/SecretSpace-Server-Windows/security/policy
+    about: Never in a public issue. Read the security policy, then use Security → Report a vulnerability.
