@@ -1,5 +1,48 @@
 # SecretSpace sync server for Windows
 
+[![Latest release](https://img.shields.io/github/v/release/usermaneGermane/SecretSpace-Server-Windows?label=release)](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/latest)
+[![Licence](https://img.shields.io/github/license/usermaneGermane/SecretSpace-Server-Windows?label=licence)](LICENSE)
+[![tests](https://img.shields.io/github/actions/workflow/status/usermaneGermane/SecretSpace-Server-Windows/tests.yml?branch=main&label=tests)](https://github.com/usermaneGermane/SecretSpace-Server-Windows/actions/workflows/tests.yml)
+[![build](https://img.shields.io/github/actions/workflow/status/usermaneGermane/SecretSpace-Server-Windows/build.yml?branch=main&label=build)](https://github.com/usermaneGermane/SecretSpace-Server-Windows/actions/workflows/build.yml)
+![Platform: Windows 10 | 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue)
+
+**SecretSpace is an open-source password manager, and this is its optional
+sync server for Windows.** It keeps your devices and shared vaults in step on
+your own network, and it only ever holds encrypted vaults: the apps encrypt
+everything on your devices, with post-quantum protection for the vault keys.
+The apps work without it; you need it only to sync.
+
+**Install:** download `SecretSpace-Server-Installer.exe` from the
+[latest release](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/latest) and run it on a
+PC that stays on (Windows 10 or 11, 64-bit). More in [Install](#install).
+
+| SecretSpace app | Repository | How you get it |
+|---|---|---|
+| Windows | [SecretSpace-Client-Windows](https://github.com/usermaneGermane/SecretSpace-Client-Windows) | installer from Releases |
+| Linux | [SecretSpace-Client-Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) | apt, or a .deb from Releases |
+| Android | [SecretSpace-Android](https://github.com/usermaneGermane/SecretSpace-Android) | APK from Releases |
+| iPhone | [SecretSpace-iOS](https://github.com/usermaneGermane/SecretSpace-iOS) | work in progress: build it yourself |
+| Browser extension (Chrome, Edge, Brave, Firefox) | [SecretSpace-Browser](https://github.com/usermaneGermane/SecretSpace-Browser) | fills from the Windows or Linux app |
+| **Sync server for Windows** | **SecretSpace-Server-Windows** (this one) | installer from Releases (optional) |
+| Sync server for Linux | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | apt, or a .deb from Releases (optional) |
+
+## SecretSpace and other password managers
+
+A rough guide to a few facts side by side (December 2026). They
+change, so check each project's own website before you choose.
+
+| | SecretSpace | Bitwarden | KeePassXC | 1Password |
+|---|---|---|---|---|
+| Open source | yes (GPL-3.0) | yes (GPL-3.0 and AGPL-3.0; some parts under its own licence) | yes (GPL) | no |
+| Sync between devices | optional, through a server you run yourself | Bitwarden's cloud, or a server you host yourself | no server: you sync the database file yourself | 1Password's cloud |
+| Online account needed | no: the account lives on your device | yes | no | yes |
+| Platforms | Windows, Linux, Android, iPhone (in progress), browser extension | Windows, macOS, Linux, Android, iOS, browser extensions, web | Windows, macOS, Linux, browser extension; phones through other KeePass apps | Windows, macOS, Linux, Android, iOS, browser extensions, web |
+| Price | free | free plan and paid plans | free | paid subscription |
+
+**Help and contributing:** [questions and ideas (Discussions)](https://github.com/usermaneGermane/SecretSpace-Server-Windows/discussions) · [reporting a security problem](SECURITY.md) · [contributing](CONTRIBUTING.md) · [what changed in each version](CHANGELOG.md).
+
+## In more detail
+
 A place to keep your encrypted vault so two PCs can stay in step. It stores
 one blob per user, numbers each revision, and refuses a write computed against
 an old one.
@@ -11,14 +54,6 @@ recovery path here, by design — the only secret that matters never leaves
 your PC.
 
 It needs no Python: the installer brings everything with it.
-
-**Formerly PassMan.** The project was renamed to SecretSpace in November
-2026, because another password manager already uses the name PassMan. Since
-2.1.0 everything a server is made of carries the new name too: its two
-programs, its task and firewall rule, its data folder and its settings.
-Installing 2.1.0 over an older server moves all of that by itself and
-changes neither the port, the token nor the vaults: see
-[Upgrading a server from before 2.1.0](#upgrading-a-server-from-before-210).
 
 **Which apps it serves.** Server **2.2.0** serves every line of the app:
 
@@ -857,7 +892,9 @@ disk: copy those elsewhere too.
 
 ## What it does not do
 
-No rate limiting, and no access logging beyond the basics. No multi-user
+Only basic rate limiting (10 wrong logins in 15 minutes pause that name for
+a minute; the admin page waits after 5), and no access logging beyond the
+basics. No multi-user
 isolation on the 2.x routes beyond the username in the path — everyone with the token can read
 every user's blob, so treat the token as a single trust boundary
 (API v2 accounts each have their own login). No push
@@ -1051,6 +1088,16 @@ systems. Make a change to either in both repositories, so the two servers
 never drift apart. SecretSpace-Client-Windows and SecretSpace-Client-Linux each keep
 a copy of `secretspace_server.py` for their end-to-end sync tests; refresh
 those too.
+
+## Formerly PassMan
+
+**Formerly PassMan.** The project was renamed to SecretSpace in November
+2026, because another password manager already uses the name PassMan. Since
+2.1.0 everything a server is made of carries the new name too: its two
+programs, its task and firewall rule, its data folder and its settings.
+Installing 2.1.0 over an older server moves all of that by itself and
+changes neither the port, the token nor the vaults: see
+[Upgrading a server from before 2.1.0](#upgrading-a-server-from-before-210).
 
 ## License
 

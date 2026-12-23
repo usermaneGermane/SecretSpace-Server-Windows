@@ -1,0 +1,86 @@
+name: Bug report
+description: Something in SecretSpace does not work as it should.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug.
+
+        **A security problem?** Do not report it here. Use the repository's
+        **Security** tab → **Report a vulnerability** (see SECURITY.md).
+
+        **Never paste real passwords, 2FA secrets, Secret Keys, recovery
+        phrases, vault files or server data.** Use a test account with
+        made-up entries.
+  - type: dropdown
+    id: app
+    attributes:
+      label: App
+      description: Where the bug happens.
+      options:
+        - Windows app
+        - Linux app
+        - Android app
+        - iPhone app
+        - Browser extension
+        - Windows server
+        - Linux server (or its admin page)
+        - apt repository
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Settings → About in the app, the installer or package name, or the server's admin page.
+      placeholder: "5.3.6"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system or device
+      description: For the browser extension, also the browser and its version.
+      placeholder: "Windows 11 24H2 / Ubuntu 24.04 / Pixel 8, Android 16 / iPhone 15, iOS 27 / Firefox 146"
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Server version, if you sync
+      description: Leave empty if you do not use a sync server.
+      placeholder: "5.1.8 on Ubuntu 26.04"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What did you do, step by step?
+      placeholder: |
+        1. Open ...
+        2. Press ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: Include the exact error message if there was one. Check screenshots and logs for personal data before you add them.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed passwords and personal data (secrets, usernames, server addresses I do not want public) from this report, its screenshots and its logs.
+          required: true
