@@ -5,9 +5,24 @@ name: build
 # server answers, and uninstalls it.
 #
 # A pull request or a push to main keeps the installer as a workflow
-# artifact. A tag v<version> also makes a DRAFT release with the installer
-# and SHA256SUMS.txt; it is published by hand once its notes are written,
-# so a published release never changes and is never without its files.
+# artifact, nothing more.
+#
+# A tag v<version> releases it, with no PC involved. The pull request bumps
+# server/version.py and adds release-notes/<version>.md; merging it makes the
+# tag and starts this workflow on it (auto-tag.yml). The run then checks that
+# the tag is the version, the notes exist, the tagged commit is on main and
+# the tests of that commit on main passed; builds the installer and checks
+# its file version; makes a DRAFT release with the installer and
+# SHA256SUMS.txt, downloads it again and checks the files; and only then
+# publishes it, with the notes, as the Latest release (a pre-release version
+# such as 5.2.0-alpha.1 is published as a pre-release and never becomes
+# Latest). If any step fails the release stays a draft. A published release
+# never changes and is never without its files; a re-run on one fails and
+# leaves it as it is.
+#
+# The file names are fixed: the admin page's Update button downloads
+# SecretSpace-Server-Installer.exe and SHA256SUMS.txt of the Latest release
+# (server/secretspace_setup.py, update_windows).
 on:
   push:
     branches: [main]
@@ -37,10 +52,30 @@ jobs:
         run: |
           version=$(python -c "import sys; sys.path.insert(0, 'builder'); import build; print(build.app_version(build.project_dir()))")
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, server/version.py $version"; exit 1; }
+          notes="release-notes/$version.md"
+          # Not just present: a file of blank lines would publish no notes.
+          grep -q '[^[:space:]]' "$notes" 2>/dev/null || { echo "$notes is missing or empty: add it in the pull request, then tag again"; exit 1; }
       - name: Build
         env:
           SECRETSPACE_BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
         run: python builder/build.py
+      - name: The installer and the programs carry the version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The four numbers Windows shows: 5.1.9 -> 5.1.9.0.
+          $want = python -c "import sys; sys.path.insert(0, 'builder'); import build; print(build.file_version(build.app_version(build.project_dir())))"
+          if ($LASTEXITCODE -ne 0) { throw 'could not read the version' }
+          foreach ($exe in 'SecretSpace-Server-Installer.exe',
+                           'build\server\SecretSpace-Server\SecretSpace-Server.exe',
+                           'build\server\SecretSpace-Server\SecretSpace-Server-Setup.exe') {
+            # Not FileVersion, a text the programs give as "5.1.9".
+            $i = (Get-Item $exe).VersionInfo
+            $got = "$($i.FileMajorPart).$($i.FileMinorPart).$($i.FileBuildPart).$($i.FilePrivatePart)"
+            if ($got -ne $want) { throw "${exe}: file version $got, expected $want" }
+            "${exe}: file version $got"
+          }
       - name: Checksums
         shell: bash
         run: sha256sum SecretSpace-Server-Installer.exe | tee SHA256SUMS.txt
@@ -103,24 +138,65 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: installer
     runs-on: ubuntu-24.04
+    # Up to 40 minutes waiting for the tests on main, then the release.
+    timeout-minutes: 60
     permissions:
       contents: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          # All of main's history, to tell whether the tagged commit is on it.
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: SecretSpace-Server-Installer
+          path: built
+      - name: The tagged commit is on main and its tests passed
+        run: |
+          set -eu
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "$TAG ($GITHUB_SHA) is not on main: merge the pull request first, then tag main's commit"; exit 1; }
+          # What main requires of a pull request. pytest comes
+          # from tests.yml on the push to main; installer is this run's own
+          # (already passed, or this job would not run) or main's push run.
+          # filter=latest: a re-run job counts, not the run it replaced.
+          required=("installer" "pytest (3.12)" "pytest (3.13)")
+          deadline=$(( $(date +%s) + 40 * 60 ))
+          while :; do
+            waiting=()
+            for name in "${required[@]}"; do
+              run=$(gh api -X GET "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs" \
+                      -f check_name="$name" -f filter=latest \
+                      -q '.check_runs | max_by(.id) // {} | "\(.status // "none") \(.conclusion // "")"')
+              read -r status conclusion <<<"$run"
+              case "$status" in
+                completed)
+                  [ "$conclusion" = success ] || { echo "$name on $GITHUB_SHA: $conclusion"; exit 1; }
+                  echo "$name: success" ;;
+                *) waiting+=("$name ($status)") ;;
+              esac
+            done
+            [ ${#waiting[@]} -eq 0 ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "after 40 minutes still not passed: ${waiting[*]}"; exit 1
+            fi
+            echo "waiting for: ${waiting[*]}"
+            sleep 30
+          done
       - name: Draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+        working-directory: built
         run: |
           set -eu
           sha256sum -c SHA256SUMS.txt
           if draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
             # A re-run may replace the files of a draft, never of a release
             # people may already have downloaded.
-            [ "$draft" = true ] || { echo "$TAG is already published"; exit 1; }
+            [ "$draft" = true ] || { echo "$TAG is already published: nothing is changed"; exit 1; }
             gh release upload "$TAG" SecretSpace-Server-Installer.exe SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" --draft --verify-tag \
@@ -128,3 +204,38 @@ jobs:
               --notes "Built by the build workflow from $TAG. Release notes to follow." \
               SecretSpace-Server-Installer.exe SHA256SUMS.txt
           fi
+      - name: The draft's files are the ones built
+        run: |
+          set -eu
+          mkdir downloaded
+          gh release download "$TAG" --dir downloaded
+          ls -l downloaded
+          (cd downloaded && sha256sum -c SHA256SUMS.txt)
+          built=$(sha256sum built/SecretSpace-Server-Installer.exe | cut -d' ' -f1)
+          got=$(sha256sum downloaded/SecretSpace-Server-Installer.exe | cut -d' ' -f1)
+          [ "$built" = "$got" ] || { echo "the release's installer is $got, the one built is $built"; exit 1; }
+          echo "the release's installer is the one built: $got"
+      - name: Publish
+        # The last step: anything above failing leaves the release a draft.
+        run: |
+          set -eu
+          version=${TAG#v}
+          case "$version" in
+            *-*) kind=(--prerelease --latest=false) ;;   # 5.2.0-alpha.1: a test version
+            *)   kind=(--latest) ;;
+          esac
+          gh release edit "$TAG" --draft=false "${kind[@]}" \
+            --title "SecretSpace Sync Server for Windows $version" \
+            --notes-file "release-notes/$version.md"
+          if [ "${kind[0]}" = --prerelease ]; then
+            [ "$(gh release view "$TAG" --json isPrerelease -q .isPrerelease)" = true ] \
+              || { echo "$TAG is not marked as a pre-release"; exit 1; }
+            echo "$TAG published as a pre-release"
+            exit 0
+          fi
+          for try in 1 2 3 4 5 6; do
+            latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name)
+            [ "$latest" = "$TAG" ] && { echo "$TAG published, and it is the Latest release"; exit 0; }
+            sleep 10
+          done
+          echo "$TAG is published but the Latest release is $latest"; exit 1

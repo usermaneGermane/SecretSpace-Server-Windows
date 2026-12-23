@@ -1,0 +1,69 @@
+name: auto-tag
+
+# Merging a version bump releases it (SEC-45): when a push to main changes
+# server/version.py to a version that has no tag yet, this makes the tag
+# v<version> on that commit and starts the release workflow, which does all
+# the checks (the tests on main, the notes, the files) before it publishes.
+#
+# A tag made with the workflow's own token starts no other workflow, so the
+# release is started here. That needs no token of anyone's.
+#
+# Nothing happens when the version is already released, and the run fails when
+# the version goes backwards or its release notes are missing.
+on:
+  push:
+    branches: [main]
+    paths: ["server/version.py"]
+
+permissions:
+  contents: write     # the tag
+  actions: write      # starting the release
+
+concurrency:
+  group: auto-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag a new version and start its release
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' server/version.py)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "::error::No version in server/version.py ('$version')"; exit 1
+          fi
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag has a release already: nothing to do"; exit 0
+          fi
+          if tagged=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+            # Tagged by an earlier try of this run, or by hand: a tag is never moved.
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "$tag is on $tagged already, not on this commit: nothing to do"; exit 0
+            fi
+          else
+            if ! grep -q '[^[:space:]]' "release-notes/$version.md" 2>/dev/null; then
+              echo "::error::release-notes/$version.md is missing or empty"; exit 1
+            fi
+            # Never backwards (a reverted bump). -alpha.1 sorts before the version itself.
+            newest=$( { git tag -l 'v[0-9]*'; echo "$tag"; } | sed 's/-/~/' | sort -V | tail -n1 | sed 's/~/-/')
+            if [ "$newest" != "$tag" ]; then
+              echo "::error::$tag is older than $newest: not tagged"; exit 1
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "SecretSpace Sync Server for Windows $version" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          fi
+          # On the tag, so that build.yml sees it as a tag push does.
+          gh workflow run build.yml --ref "$tag"
+          echo "$tag is on $GITHUB_SHA and its release has started" | tee -a "$GITHUB_STEP_SUMMARY"

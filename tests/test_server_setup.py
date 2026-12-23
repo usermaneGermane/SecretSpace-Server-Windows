@@ -285,6 +285,32 @@ def test_show_token_prints_it(tmp_path):
     assert out == (tmp_path / "token").read_text().strip()
 
 
+def test_the_token_is_called_what_it_is(tmp_path, monkeypatch):
+    """The sign-up code: nothing says that a device needs it to sync."""
+    said = [run_setup(tmp_path, answers=["", "", ""])[0],
+            win_setup(tmp_path / "win", answers=["", "", ""])[0],
+            run_setup(tmp_path, answers=["y"], argv=["new-token"])[0]]
+    for out in said:
+        assert "sign-up code" in out
+        assert "Save & sync" not in out and "every PC" not in out.lower()
+        assert "opens nothing" not in out
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_token_that_opens_nothing_says_so(tmp_path, capsys, closed):
+    """An admin made a sign-up code, or closed sign-up."""
+    win_setup(tmp_path, answers=["", "", ""])
+    accounts = secretspace_server.AccountStore(str(tmp_path / "store"))
+    accounts.close_signup() if closed else accounts.new_signup_code()
+    capsys.readouterr()
+    out, _ = win_setup(tmp_path, argv=["show-token"])
+    # What a script reads stays the token alone.
+    assert out == (tmp_path / "token").read_text().strip()
+    assert "opens nothing" in capsys.readouterr().err
+    out, _ = win_setup(tmp_path, argv=["new-token", "--yes"])
+    assert "opens nothing" in out and "Give it to people" not in out
+
+
 def test_show_token_without_one_says_to_run_setup(tmp_path):
     with pytest.raises(SystemExit) as stop:
         run_setup(tmp_path, argv=["show-token"])

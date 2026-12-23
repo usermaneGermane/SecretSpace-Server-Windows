@@ -62,7 +62,7 @@ def test_health_answers_an_app_that_is_too_old(server):
 
 
 @pytest.mark.parametrize("method, path", [
-    ("GET", "/v2/me"), ("GET", "/vault/me"), ("PUT", "/vault/me"),
+    ("GET", "/v2/me"), ("GET", "/elsewhere"), ("PUT", "/elsewhere"),
     ("PUT", "/v2/me/keyset"), ("POST", "/v2/login"), ("DELETE", "/v2/vaults/x")])
 def test_an_app_that_is_too_old_is_refused_everywhere_else(server, method, path):
     status, body = server(method, path, "windows/4.99.99",
@@ -93,7 +93,7 @@ def test_without_a_version_file_it_says_nothing(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("method, path", [
-    ("GET", "/v2/me"), ("GET", "/vault/me"), ("PUT", "/vault/me"),
+    ("GET", "/v2/me"), ("GET", "/elsewhere"), ("PUT", "/elsewhere"),
     ("PUT", "/v2/me/keyset"), ("POST", "/v2/login"), ("DELETE", "/v2/vaults/x")])
 def test_a_refused_request_does_nothing_else(server, monkeypatch, method, path):
     """Not even store the upload it just refused."""

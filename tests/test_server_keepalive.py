@@ -9,7 +9,6 @@ close" is honoured, and an HTTP/1.0 client or an app that opens a new
 connection per request (5.0/5.1) is served as before.
 """
 
-import base64
 import http.client
 import json
 import os
@@ -23,9 +22,14 @@ sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
 
 import secretspace_server                                           # noqa: E402
-from test_server_http import TOKEN, VAULT_1, server              # noqa: E402,F401
+from test_server_http import (ALICE, TOKEN, VAULT_1,               # noqa: E402
+                              server)                               # noqa: F401
 
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def auth(server) -> dict:
+    """alice's login (the account is made at the first use)."""
+    return {"Authorization": f"Bearer {server.session}"}
 
 
 def connect(server):
@@ -82,10 +86,10 @@ def test_three_requests_over_one_connection(server):
         status, headers, raw = ask(conn, "GET", "/health")
         assert status == 200 and json.loads(raw)["ok"] is True
         sock = conn.sock
-        status, _, _ = ask(conn, "PUT", "/vault/alice", {"blob": VAULT_1}, AUTH)
+        status, _, _ = ask(conn, "PUT", ALICE, {"blob": VAULT_1}, auth(server))
         assert status == 200
         assert conn.sock is sock
-        status, _, raw = ask(conn, "GET", "/vault/alice", headers=AUTH)
+        status, _, raw = ask(conn, "GET", ALICE, headers=auth(server))
         assert status == 200 and json.loads(raw)["blob"] == VAULT_1
         assert conn.sock is sock            # never reconnected
         assert headers.get("Connection") is None
@@ -98,28 +102,30 @@ def test_error_answers_keep_the_connection_usable(server):
     try:
         ask(conn, "GET", "/health")
         sock = conn.sock
-        assert ask(conn, "GET", "/nothing", headers=AUTH)[0] == 404
-        assert ask(conn, "GET", "/vault/alice")[0] == 401        # no token
-        assert ask(conn, "PUT", "/vault/alice", b"not json", AUTH)[0] == 400
-        assert ask(conn, "PUT", "/vault/alice", {"blob": VAULT_1}, AUTH)[0] == 200
-        assert ask(conn, "PUT", "/vault/alice", {"blob": VAULT_1},
-                   {**AUTH, "If-Match": "7"})[0] == 409
+        mine = auth(server)
+        assert ask(conn, "GET", "/nothing", headers=mine)[0] == 404
+        assert ask(conn, "GET", ALICE)[0] == 401                 # no login
+        assert ask(conn, "PUT", ALICE, b"not json", mine)[0] == 400
+        assert ask(conn, "PUT", ALICE, {"blob": VAULT_1}, mine)[0] == 200
+        assert ask(conn, "PUT", ALICE, {"blob": VAULT_1},
+                   {**mine, "If-Match": "7"})[0] == 409
+        assert ask(conn, "PUT", "/vault/alice", {"blob": VAULT_1})[0] == 410
         assert ask(conn, "GET", "/v2/me")[0] == 401
         assert ask(conn, "POST", "/v2/login", {"username": "nobody",
                                                 "login_key": "AAAA"})[0] >= 400
-        assert ask(conn, "GET", "/vault/alice/meta", headers=AUTH)[0] == 200
+        assert ask(conn, "GET", ALICE + "/meta", headers=mine)[0] == 200
         assert conn.sock is sock
     finally:
         conn.close()
 
 
 def test_a_small_body_refused_unread_is_read_away(server):
-    """A PUT refused before its body was needed (no token): the body must
+    """A PUT refused before its body was needed (no login): the body must
     not be taken for the next request."""
     with socket.create_connection(("127.0.0.1", server.port), timeout=10) as s:
         body = json.dumps({"blob": VAULT_1}).encode()
         head, _ = raw_exchange(s, (
-            f"PUT /vault/alice HTTP/1.1\r\nHost: x\r\n"
+            f"PUT {ALICE} HTTP/1.1\r\nHost: x\r\n"
             f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
         assert head.startswith(b"HTTP/1.1 401")
         assert b"Connection: close" not in head
@@ -131,7 +137,7 @@ def test_a_big_body_refused_unread_ends_the_connection(server):
     body = b"x" * (secretspace_server.KEEPALIVE_DRAIN_BYTES + 1)
     with socket.create_connection(("127.0.0.1", server.port), timeout=10) as s:
         head, _ = raw_exchange(s, (
-            f"PUT /vault/alice HTTP/1.1\r\nHost: x\r\n"
+            f"PUT {ALICE} HTTP/1.1\r\nHost: x\r\n"
             f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
         assert head.startswith(b"HTTP/1.1 401")
         assert b"\r\nConnection: close" in head
@@ -140,13 +146,15 @@ def test_a_big_body_refused_unread_ends_the_connection(server):
 
 @pytest.mark.parametrize("method,path,token", [
     ("GET", "/health", False),
-    ("GET", "/vault/alice", True),
-    ("GET", "/vault/alice/meta", True),
-    ("GET", "/vault/alice", False),             # 401
+    ("GET", ALICE, True),
+    ("GET", ALICE + "/meta", True),
+    ("GET", ALICE, False),                      # 401
+    ("GET", "/vault/alice", True),              # 410
+    ("PATCH", "/vault/alice", False),           # 410, whatever the method
     ("GET", "/elsewhere", True),                # 404
-    ("POST", "/vault/alice", True),             # 501, send_error
-    ("DELETE", "/vault/alice", True),           # 501, send_error
-    ("PATCH", "/vault/alice", True),            # 501, no such method
+    ("POST", "/elsewhere", True),               # 501, send_error
+    ("DELETE", "/elsewhere", True),             # 501, send_error
+    ("PATCH", ALICE, True),                     # 501, no such method
     ("GET", "/v2/me", False),                   # 401 (v2)
     ("GET", "/v2/nothing", True),               # v2 refusal
     ("GET", "/v2/prelogin/nobody", False),
@@ -155,7 +163,7 @@ def test_every_answer_has_a_content_length(server, method, path, token):
     conn = connect(server)
     try:
         status, headers, raw = ask(conn, method, path,
-                                   headers=AUTH if token else {})
+                                   headers=auth(server) if token else {})
         assert headers.get("Content-Length") == str(len(raw)), (status, headers)
     finally:
         conn.close()
@@ -231,8 +239,8 @@ def test_chunked_bodies_end_the_connection(server):
     """No SecretSpace app sends one; with no length to go by, the server
     must not read on into what follows."""
     with socket.create_connection(("127.0.0.1", server.port), timeout=10) as s:
-        s.sendall(b"PUT /vault/alice HTTP/1.1\r\nHost: x\r\n"
-                  b"Authorization: Bearer " + TOKEN.encode() + b"\r\n"
+        s.sendall(b"PUT " + ALICE.encode() + b" HTTP/1.1\r\nHost: x\r\n"
+                  b"Authorization: Bearer " + server.session.encode() + b"\r\n"
                   b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         got = b""
         while chunk := s.recv(4096):
@@ -247,9 +255,8 @@ def test_a_one_request_per_connection_client_works_as_before(server):
     for _ in range(5):
         status, _, body = server.request("GET", "/health", token=None)
         assert status == 200 and body["ok"] is True
-    blob = base64.b64encode(b"PMV2" + bytes(range(70))).decode()
-    assert server.push("alice", blob)[0] == 200
-    assert server.pull("alice")[2]["blob"] == blob
+    assert server.push(VAULT_1)[0] == 200
+    assert server.pull()[2]["blob"] == VAULT_1
 
 
 def test_over_tls_one_handshake_serves_many_requests(tmp_path):
@@ -275,8 +282,8 @@ def test_over_tls_one_handshake_serves_many_requests(tmp_path):
         try:
             assert ask(conn, "GET", "/health")[0] == 200
             sock = conn.sock
-            assert ask(conn, "GET", "/vault/alice", headers=AUTH)[0] == 200
-            assert ask(conn, "GET", "/nothing", headers=AUTH)[0] == 404
+            assert ask(conn, "GET", "/v2/prelogin/alice")[0] == 200
+            assert ask(conn, "GET", "/nothing")[0] == 404
             assert ask(conn, "GET", "/health")[0] == 200
             assert conn.sock is sock
         finally:

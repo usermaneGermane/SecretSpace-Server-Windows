@@ -431,26 +431,6 @@ def test_a_new_password_must_come_with_a_real_keyset(server, alice):
     assert login(server, alice)[0] == 200                     # unchanged
 
 
-# --- 2.x beside it --------------------------------------------------------------
-
-def test_2x_sync_is_untouched_by_accounts(server, alice):
-    blob = b64(b"PMV2" + os.urandom(60))
-    assert server.push("alice", blob)[0] == 200               # 2.x user "alice"
-    status, _, body = server.pull("alice")
-    assert body["blob"] == blob
-    # the two "alice"s are unrelated: the account's vault is still empty
-    session = session_for(server, alice)
-    _, _, mine = server.request("GET", f"/v2/vaults/{alice.vault}", token=session)
-    assert mine["blob"] is None
-    # and no 2.x name can reach the v2 folder
-    assert server.pull("_v2")[0] == 404
-
-
-def test_a_session_does_not_open_2x_vaults(server, alice):
-    session = session_for(server, alice)
-    assert server.request("GET", "/vault/alice", token=session)[0] == 401
-
-
 def test_health_says_which_apis(server):
     _, _, body = server.request("GET", "/health", token=None)
-    assert body["api"] == [1, 2]
+    assert body["api"] == [2]            # 1, the 2.x routes, ended in 5.1.9

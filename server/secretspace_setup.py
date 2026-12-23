@@ -4,7 +4,7 @@ SecretSpace sync server setup -- where it listens, its token, its firewall rule.
 
 Linux (systemd):
     sudo python3 secretspace_setup.py              # ask, then write the settings
-    sudo python3 secretspace_setup.py new-token    # replace a leaked token
+    sudo python3 secretspace_setup.py new-token    # replace the token
     sudo python3 secretspace_setup.py show-token   # print the token
     sudo python3 secretspace_setup.py tls          # turn HTTPS on (below)
     sudo python3 secretspace_setup.py migrate      # move an install from
@@ -30,8 +30,12 @@ on (`--allow-from 192.168.0.1`):
   Firewall rule and a Task Scheduler task (at startup, as LOCAL SERVICE)
   are created or replaced, and the server is (re)started.
 
+The token is the sign-up code: whoever has it can make an account here, until
+an admin makes another code (or closes sign-up) on the admin web page. After
+that it opens nothing. Devices that already sync never need it.
+
 `new-token` writes a fresh token, restarts the server and prints the new
-value. Every PC then needs it in Settings -> Sync before it can sync again.
+value. Accounts and devices are not affected.
 
 `tls` turns HTTPS on: it makes a certificate for the addresses this server
 is reached at (with `openssl`), keeps it beside the token, and restarts the
@@ -743,9 +747,10 @@ def cmd_setup(args, ask=input, say=print, run=_run):
 
     if read_token(token_path) is None:
         token = write_token(token_path, args.platform, run)
-        say(f"Created the token in {token_path}.")
+        say(f"Created the token in {token_path}. It is the sign-up code: an "
+            "app asks for it once, to make an account here.")
         if windows:
-            say(f"Token (enter it on each PC in Settings -> Sync): {token}")
+            say(f"Token (the sign-up code): {token}")
         else:
             say(f"Show it with: sudo cat {token_path}")
 
@@ -794,11 +799,24 @@ def cmd_setup(args, ask=input, say=print, run=_run):
         say(line)
 
 
+#: Said when an admin made a sign-up code, or closed sign-up.
+TOKEN_UNUSED = ("Note: this token opens nothing. Sign-up has its own code, or "
+                "is closed: see Sign-up on the admin web page.")
+
+
+def token_unused(args):
+    """Whether sign-up no longer goes by the token."""
+    return secretspace_server.AccountStore(store_dir(args)).signup() \
+        is not None
+
+
 def cmd_new_token(args, ask=input, say=print, run=_run):
     token_path = os.path.join(args.config_dir, "token")
     if not args.yes:
-        say("Every PC that syncs will need the new token before it can sync "
-            "again.")
+        say("The token is the sign-up code for new accounts. Accounts and "
+            "devices that already sync are not affected.")
+        if token_unused(args):
+            say(TOKEN_UNUSED)
         if ask("Replace the token? [y/N]: ").strip().lower() not in ("y",
                                                                       "yes"):
             say("Token unchanged.")
@@ -814,8 +832,9 @@ def cmd_new_token(args, ask=input, say=print, run=_run):
     say("New token:")
     say(f"    {token}")
     say("")
-    say("On each PC: unlock each synced vault, open Settings -> Sync, paste "
-        "it as the token, keep the address, and press Save & sync.")
+    say(TOKEN_UNUSED if token_unused(args) else
+        "Give it to people who are to make an account here, as the sign-up "
+        "code. The old one no longer works.")
 
 
 def cmd_show_token(args, ask=input, say=print, run=_run):
@@ -823,6 +842,8 @@ def cmd_show_token(args, ask=input, say=print, run=_run):
     if token is None:
         sys.exit("There is no token yet; run the setup first.")
     say(token)
+    if token_unused(args):              # not on stdout, which scripts read
+        print(TOKEN_UNUSED, file=sys.stderr)
 
 
 def cmd_remove(args, ask=input, say=print, run=_run):
@@ -1946,8 +1967,8 @@ def cmd_admin_helper(args, ask=input, say=print, run=_run):
 
 #: What the menu offers, in order: (label, command).
 MENU = (("Change network, port or allowed addresses", "setup"),
-        ("Replace the token", "new-token"),
-        ("Show the token", "show-token"),
+        ("Replace the token (sign-up code)", "new-token"),
+        ("Show the token (sign-up code)", "show-token"),
         ("Turn HTTPS on (a new certificate)", "tls"),
         ("Admin web page (admins, port)", "admin"))
 
@@ -2048,10 +2069,10 @@ def parse_args(argv):
                             "firewall, e.g. a PC on another network; "
                             "repeat or comma-separate for more, 'none' "
                             "clears them; skips the question")
-    new = sub.add_parser("new-token", help="replace the token")
+    new = sub.add_parser("new-token", help="replace the token (the sign-up code)")
     new.add_argument("--yes", action="store_true",
                      help="do not ask for confirmation")
-    sub.add_parser("show-token", help="print the token")
+    sub.add_parser("show-token", help="print the token (the sign-up code)")
     sub.add_parser("remove", help="Windows: remove the task and firewall rule")
     sub.add_parser("menu", help="choose one of the above from a list")
     migrate = sub.add_parser("migrate", help="Linux: give an install from "

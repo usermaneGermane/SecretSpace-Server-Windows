@@ -1733,6 +1733,22 @@ def test_show_the_token_needs_the_password(admin):
     assert TOKEN not in json.dumps(admin.events())
 
 
+@pytest.mark.parametrize("then", ["new", "close"])
+def test_a_token_that_opens_nothing_is_not_offered(admin, then):
+    """Sign-up has its own code, or is closed: the token is not used."""
+    browser = admin.browser()
+    assert "<h2>Server token</h2>" in browser.get("/admin/signup")[2]
+    browser.post(f"/admin/signup/{then}")
+    page = browser.get("/admin/signup")[2]
+    assert "Server token" not in page and "/admin/signup/token" not in page
+    # ...nor shown to a page opened before that
+    browser.post("/admin/signup/token", {"password": PASSWORD})
+    page = browser.get("/admin/signup")[2]
+    assert "not used any more" in page and TOKEN not in page
+    assert not [e for e in admin.events()
+                if e.get("event") == "admin_token_shown"]
+
+
 # --- Web admins -----------------------------------------------------------------------------
 
 def admin_row(page, name):
@@ -2182,8 +2198,6 @@ def test_the_token_is_the_sign_up_code_until_a_code_is_set(admin):
     assert len(code) >= 16 and code != TOKEN
     assert signup(admin.server, Account("erin"))[0] == 401       # no longer
     assert signup(admin.server, Account("erin"), token=code)[0] == 201
-    # The 2.x vault sync keeps the token.
-    assert admin.server.request("GET", "/vault/someone/meta")[0] == 200
 
 
 def test_certificate_facts(tmp_path):
@@ -2529,7 +2543,7 @@ def test_sign_up_open_and_closed(admin):
     assert admin.accounts.signup()["open"] is True
     assert admin.accounts.signup()["code"] != code
     page = browser.get("/admin/signup")[2]
-    assert "<h2>Server token</h2>" in page and 'name="password"' in page
+    assert "<h2>Server token</h2>" not in page       # it opens nothing now
 
 
 def test_the_script_copies_and_closes_panels(admin):
