@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-SECTION_SHA256 = "7913cd6f34c0c54ae5169076804e2bc5b81b46c72235634fa1038232cb9c74f7"
+SECTION_SHA256 = "bfc7996b9288db760cafb34015b1c4051aa4204abda6fe6b1bc6e31c0495bee2"
 
 
 def _root():
@@ -107,9 +107,13 @@ def test_this_app_is_in_the_table_with_the_server_it_asks_for():
 @pytest.mark.skipif(CLIENT, reason="a server's check")
 def test_this_server_serves_every_row_of_the_table():
     own = _own_version()
-    needs = [tuple(map(int, r[2].split("."))) for r in _rows()
-             if r[2] != "any"]
+    needs = [r[2] for r in _rows()]
+    ended = [n[len("up to "):] for n in needs if n.startswith("up to ")]
+    needs = [tuple(map(int, n.split("."))) for n in needs
+             if not n.startswith("up to ")]
     assert needs and max(needs) <= own
+    # A row this server no longer serves ended before it.
+    assert all(tuple(map(int, n.split("."))) < own for n in ended)
     sys.path.insert(0, SOURCE)
     import secretspace_server
     assert secretspace_server.LEGACY_VAULT_MAGIC == b"PMV3"   # 3.x / 1.x

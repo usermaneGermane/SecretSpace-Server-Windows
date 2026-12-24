@@ -2,6 +2,20 @@
 
 Every released version of SecretSpace-Server-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [5.1.10](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.1.10) - 2026-12-24
+
+### New in 5.1.10: what the logs keep, and who can ask
+
+No action is needed on the server or the devices; the log settings are there when you want them.
+
+- **You choose what the logs keep**, on the admin page (*Log* → *What the logs keep*) or with *What the logs keep* in the setup's menu. The addresses devices connect from can be written in full (as until now), shortened to their network, or not at all. Audit log lines can be removed after a number of days. **By default nothing changes.** Older lines are not rewritten. The days do not apply to `server.log`, which is renamed at 5 MB as before.
+- **A stranger learns less about account names.** Someone who only reaches the server could tell a real account from a made-up answer by the order of its fields, by the time a wrong login took, by a different message for an account that cannot be recovered yet, and by how the name was spelled. These answers are now alike. What is left is in the README, under *Limits on trying*.
+- **One address can only try so often**, as well as one name: failed logins, recoveries and sign-ups, and questions about names. A device that syncs is never counted, so a household or an office behind one address does not notice it.
+
+For developers: `POST /v2/recovery` for an account with no proof stored answers **401**, as for a wrong proof (it was **409**). The calls without a login can answer **429** for an address. The settings are `SECRETSPACE_LOG_ADDRESSES` and `SECRETSPACE_LOG_DAYS`.
+
+*Works with:* Every 5.x app (Windows, Linux, Android, iPhone), as before. Nothing to do on the devices.
+
 ## [5.1.9](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.1.9) - 2026-12-24
 
 ### New in 5.1.9: the old 2.x sync is gone

@@ -43,6 +43,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -316,6 +317,22 @@ SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 14, 8, 1
 MAX_LOGIN_FAILURES = 10
 FAILURE_WINDOW = 15 * 60
 LOCKOUT_SECONDS = 60
+#: Names whose wrong logins are counted at once. Names nobody has are counted
+#: too, so without a limit made-up ones would fill the memory.
+MAX_NAMES_COUNTED = 10000
+
+#: What one address may do without a login, as (tries at once, tries that come
+#: back per minute). Asking about a name (pre-login, recovery copy) counts
+#: every time; a login, a recovery or a sign-up only when it fails. So any
+#: number of devices behind one address can sync, and what runs out is
+#: guessing and collecting names. This machine itself is not limited: a
+#: reverse proxy here would make everyone one address.
+ADDRESS_LOOKUPS = (120, 12)
+ADDRESS_FAILURES = (300, 20)
+#: Addresses counted at once; the one quiet for longest makes room.
+MAX_ADDRESSES_COUNTED = 10000
+TOO_MANY_FROM_ADDRESS = ("Too many attempts from this address. Wait a minute, "
+                         "then try again.")
 
 #: The client's Argon2id default, for the made-up answer to a pre-login for an
 #: account that does not exist (see AccountStore.prelogin).
@@ -336,6 +353,13 @@ MAX_VAULTS_LISTED = 200
 #: A file that reaches this size is renamed to <name>.1 (replacing the
 #: previous .1) and a new one started.
 AUDIT_ROTATE_BYTES = 2 * 1024 * 1024
+#: What the logs say of the address a request came from: "full"; "short", the
+#: network only (IPv4 with its last number 0, IPv6 to /48); or "off".
+LOG_ADDRESS_MODES = ("full", "short", "off")
+#: The most days the audit logs can be told to keep their lines (0: no limit
+#: of days, only the size above), and how often older ones are looked for.
+LOG_DAYS_MAX = 3650
+LOG_PRUNE_SECONDS = 24 * 3600
 #: Lines an owner is sent when asking for a vault's log.
 AUDIT_LINES_SENT = 200
 
@@ -540,10 +564,127 @@ def login_key_matches(login_key: bytes, stored: dict) -> bool:
         return False
 
 
-class AccountStore:
-    """Accounts, sessions and vaults of API v2, under <store>/_v2."""
+#: What a login or a recovery is checked against for a name with no account:
+#: no key has this hash, and checking takes as long as for a real one.
+_NOBODY = {"salt": _b64(bytes(16)), "hash": _b64(bytes(32)), "n": SCRYPT_N,
+           "r": SCRYPT_R, "p": SCRYPT_P}
 
-    def __init__(self, store_root: str):
+
+def check_log_addresses(text) -> str:
+    """The log_addresses setting ("" is "full"), or ValueError."""
+    mode = str(text or "").strip().lower() or "full"
+    if mode not in LOG_ADDRESS_MODES:
+        raise ValueError(f"{text!r} is not a way to log addresses: use "
+                         f"{', '.join(LOG_ADDRESS_MODES)}.")
+    return mode
+
+
+def check_log_days(text) -> int:
+    """The log_days setting ("" is 0, no limit), or ValueError."""
+    text = str("" if text is None else text).strip() or "0"
+    if not re.fullmatch(r"[0-9]{1,5}", text) or int(text) > LOG_DAYS_MAX:
+        raise ValueError(f"{text!r} is not a number of days from 0 (no limit) "
+                         f"to {LOG_DAYS_MAX}.")
+    return int(text)
+
+
+def _ip(address):
+    """``address`` as an IP address, an IPv4 one inside IPv6 as itself;
+    None when it is not one."""
+    try:
+        ip = ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def logged_address(address, mode: str) -> str:
+    """A client's address as the logs may hold it (LOG_ADDRESS_MODES); ""
+    for none. Only for logs: the limits and the admin page's logins go by
+    the real one, in memory."""
+    if mode == "full" or not address:
+        return str(address or "")
+    ip = _ip(address) if mode == "short" else None
+    if ip is None:
+        return ""
+    network = ipaddress.ip_network(f"{ip}/{24 if ip.version == 4 else 48}",
+                                   strict=False)
+    return str(network.network_address)
+
+
+class AddressLimit:
+    """
+    How often one address may try something: ``size`` times at once, and
+    ``per_minute`` more each minute. One IPv6 network (/64) is one address.
+    In memory only, for MAX_ADDRESSES_COUNTED addresses.
+    """
+
+    def __init__(self, size: int, per_minute: float, clock=time.monotonic):
+        self.size, self.per_minute, self.clock = size, per_minute, clock
+        self._used = collections.OrderedDict()  # address -> [used, at, said]
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(address):
+        """What is counted, or None for this machine (not limited)."""
+        ip = _ip(address)
+        if ip is None:
+            return str(address)[:64]
+        if ip.is_loopback:
+            return None
+        if ip.version == 6:
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+        return str(ip)
+
+    def take(self, address) -> bool:
+        """One try, counted now: False when none is left."""
+        key = self._key(address)
+        if key is None:
+            return True
+        now = self.clock()
+        with self._lock:
+            entry = self._used.pop(key, None) or [0.0, now, False]
+            entry[0] = max(0.0, entry[0] - (now - entry[1]) *
+                           self.per_minute / 60)
+            entry[1] = now
+            if not entry[0]:
+                entry[2] = False
+            self._used[key] = entry             # the newest, at the end
+            while len(self._used) > MAX_ADDRESSES_COUNTED:
+                self._used.popitem(last=False)
+            if entry[0] + 1 > self.size:
+                return False
+            entry[0] += 1
+            return True
+
+    def give_back(self, address) -> None:
+        """That try does not count after all."""
+        with self._lock:
+            entry = self._used.get(self._key(address))
+            if entry:
+                entry[0] = max(0.0, entry[0] - 1)
+
+    def first_refusal(self, address) -> bool:
+        """Is this the first refusal since the address was last quiet? (One
+        line in the log for it, not one per try.)"""
+        with self._lock:
+            entry = self._used.get(self._key(address))
+            if not entry or entry[2]:
+                return False
+            entry[2] = True
+            return True
+
+
+class AccountStore:
+    """Accounts, sessions and vaults of API v2, under <store>/_v2.
+    ``log_addresses`` and ``log_days``: what its audit logs keep."""
+
+    def __init__(self, store_root: str, log_addresses: str = "full",
+                 log_days: int = 0):
+        self.log_addresses = log_addresses
+        self.log_days = log_days
+        self.lookups = AddressLimit(*ADDRESS_LOOKUPS)
+        self.tries = AddressLimit(*ADDRESS_FAILURES)
         self.root = os.path.join(os.path.abspath(store_root), V2_DIR)
         self.vaults = Store(os.path.join(self.root, "vaults"))
         self._failures = {}               # username (lower) -> [times]
@@ -582,9 +723,11 @@ class AccountStore:
         """
         Append one line to a vault's log (``vault_id`` None: the log of
         logins). Never raises: a full disk must not turn a finished upload
-        into an error -- the line is then simply missing.
+        into an error -- the line is then simply missing. ``address`` is the
+        real one; the line holds what the log_addresses setting lets it.
         """
-        line = {"at": utc_now(), "event": event, "by": by, "address": address}
+        line = {"at": utc_now(), "event": event, "by": by,
+                "address": logged_address(address, self.log_addresses)}
         line.update(details)
         path = self._audit_path(vault_id)
         try:
@@ -600,11 +743,75 @@ class AccountStore:
         except OSError:
             pass
 
+    def _audit_files(self) -> list:
+        """Every audit log there is: the logins', each vault's and those of
+        the deleted vaults, each with its .1."""
+        folders = []
+        for parent in (self.vaults.root, os.path.join(self.root, "deleted")):
+            try:
+                folders += [os.path.join(parent, n) for n in os.listdir(parent)]
+            except OSError:
+                pass
+        paths = [self._audit_path()] + [os.path.join(f, "audit.log")
+                                        for f in folders]
+        return [p + end for p in paths for end in (".1", "")]
+
+    def prune_audit(self, now: float = None) -> int:
+        """
+        Remove the audit lines older than log_days, and say how many. With 0
+        nothing is ever removed. Each file is written anew beside the old one
+        and swapped in, so a crash leaves one or the other; a file that
+        cannot be changed now is left for the next time.
+        """
+        if not self.log_days:
+            return 0
+        oldest = datetime.fromtimestamp(
+            (time.time() if now is None else now) - self.log_days * 86400,
+            timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        removed = 0
+        for path in self._audit_files():
+            # _lock too: a vault's folder must not be moved (deleted) while
+            # a file in it is open, nor a backup made half-way.
+            with _lock, self._audit_lock:
+                try:
+                    removed += self._prune_file(path, oldest)
+                except OSError:
+                    pass
+        return removed
+
+    @staticmethod
+    def _prune_file(path: str, oldest: str) -> int:
+        try:
+            with open(path, "rb") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            return 0
+        kept, keep = [], True
+        for line in lines:
+            try:
+                at = json.loads(line.decode("utf-8"))["at"]
+                datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ")
+                keep = at >= oldest
+            except (ValueError, KeyError, TypeError):
+                pass            # cannot be read: goes with the line before it
+            if keep:
+                kept.append(line)
+        if len(kept) == len(lines):
+            return 0
+        if kept:
+            write_atomic(path, b"".join(kept))
+        else:
+            os.remove(path)
+        return len(lines) - len(kept)
+
     def audit_lines(self, vault_id: str) -> dict:
         """The newest lines of a vault's log, oldest first."""
         lines = []
         try:
-            with open(self._audit_path(vault_id), encoding="utf-8") as f:
+            # Locked, as every reader: Windows does not let a file that is
+            # open be renamed (audit) or swapped (prune_audit).
+            with self._audit_lock, \
+                    open(self._audit_path(vault_id), encoding="utf-8") as f:
                 for text in f.readlines()[-AUDIT_LINES_SENT:]:
                     try:
                         line = json.loads(text)
@@ -643,22 +850,40 @@ class AccountStore:
         return key
 
     # -- pre-login ------------------------------------------------------------
+    def _made_up(self, username: str) -> tuple:
+        """
+        (the name as it is spelled, the salt) of an account that does not
+        exist: from a key only this server has, so the same on every ask and
+        for every way of typing the name. The apps need the stored spelling
+        of a real account (it goes into the keys), so a made-up one gets a
+        usual spelling as well: "name", now and then "Name".
+        """
+        mac = hmac.new(self._server_key(), b"prelogin|" +
+                       username.lower().encode(), hashlib.sha256).digest()
+        name = username.lower()
+        if mac[16] < 64:
+            name = name[:1].upper() + name[1:]
+        return name, mac[:16]
+
     def prelogin(self, username: str) -> dict:
         """
         How a device turns this account's master password into keys: the
         Argon2id salt and cost from the stored keyset. For a name with no
         account the answer is made up -- a salt derived from a key only this
         server has, so it is the same on every ask -- and the login then simply
-        fails. That way the answer says nothing about which names exist.
+        fails. That way the answer does not say which names exist: both are
+        written alike, field by field, and take about as long.
         """
         if not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         record = self._read_json(self._account_path(username))
         if record:
-            return {"username": record["username"], "kdf": record["kdf"]}
-        salt = hmac.new(self._server_key(), b"prelogin|" + username.lower().encode(),
-                        hashlib.sha256).digest()[:16]
-        return {"username": username, "kdf": {**DEFAULT_KDF, "salt": _b64(salt)}}
+            name, kdf = record["username"], record["kdf"]
+        else:
+            name, salt = self._made_up(username)
+            kdf = {**DEFAULT_KDF, "salt": _b64(salt)}
+        return {"username": name, "kdf": {
+            field: kdf[field] for field in (*DEFAULT_KDF, "salt")}}
 
     # -- sign-up ------------------------------------------------------------
     def create_account(self, body: dict) -> dict:
@@ -712,15 +937,18 @@ class AccountStore:
     def _paused(self, username: str) -> bool:
         now = time.time()
         with self._failure_lock:
-            recent = [t for t in self._failures.get(username.lower(), [])
+            recent = [t for t in self._failures.pop(username.lower(), [])
                       if now - t < FAILURE_WINDOW]
-            self._failures[username.lower()] = recent
+            if recent:
+                self._failures[username.lower()] = recent
             return (len(recent) >= MAX_LOGIN_FAILURES
                     and now - recent[-1] < LOCKOUT_SECONDS)
 
     def _failed(self, username: str) -> None:
         with self._failure_lock:
             self._failures.setdefault(username.lower(), []).append(time.time())
+            while len(self._failures) > MAX_NAMES_COUNTED:
+                del self._failures[next(iter(self._failures))]
 
     def login(self, body: dict) -> dict:
         username = body.get("username")
@@ -733,7 +961,7 @@ class AccountStore:
         record = self.account(username)
         # Hash even when there is no such account, so the answer takes as long
         # either way and its timing does not tell which names exist.
-        stored = record["login"] if record else hash_login_key(b"\0" * 32)
+        stored = record["login"] if record else _NOBODY
         ok = login_key_matches(login_key, stored) and record is not None
         if not ok or record.get("disabled"):
             self._failed(username)
@@ -950,16 +1178,19 @@ class AccountStore:
         """
         The account's keyset under its 12-word phrase, for a device that
         recovers the account. Handing it out is safe: it opens only with the
-        phrase, 128 random bits. For a name with no account the answer is
-        made up, the same on every ask, so it says nothing about which names
-        exist (as prelogin).
+        phrase, 128 random bits. For a name with no account, or a disabled
+        one, the copy is made up, the same on every ask, so it does not say
+        which names exist (as prelogin). One thing tells: a copy made by
+        SecretSpace 3 that never got a new phrase is still in the old format.
         """
         if not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         # Any letter case, as the account's file is found (prelogin's rule).
         record = self._read_json(self._account_path(username))
-        if record and record.get("username") and not record.get("disabled"):
+        if record and not record.get("disabled"):
             return {"username": record["username"], "recovery": record["recovery"]}
+        # A disabled account keeps its spelling, as in the pre-login.
+        name = record["username"] if record else self._made_up(username)[0]
         key = self._server_key()
         filler, block = b"", 0
         while len(filler) < _RECOVERY_BODY:
@@ -968,7 +1199,7 @@ class AccountStore:
             block += 1
         header = _KEYSET_MAGIC + bytes([_KEYSET_VERSION, 0]) + \
             bytes(4 + 1 + 1 + 16)
-        return {"username": username,
+        return {"username": name,
                 "recovery": _b64(header + filler[:_RECOVERY_BODY])}
 
     def recover(self, body: dict) -> dict:
@@ -992,15 +1223,16 @@ class AccountStore:
         record = self.account(username)
         stored = (record or {}).get("recovery_check")
         # Hash even when there is nothing to compare with, as login does.
-        ok = login_key_matches(proof, stored or hash_login_key(b"\0" * 32)) \
+        ok = login_key_matches(proof, stored or _NOBODY) \
             and stored is not None and not record.get("disabled")
         if not ok:
             self._failed(username)
-            if record is not None and stored is None and not record.get("disabled"):
-                raise V2Error(409, "This account cannot be recovered on this "
-                                   "server yet: sync it once from a device with "
-                                   "SecretSpace 3.0.0-alpha.7 or newer.")
-            raise V2Error(401, "The recovery phrase does not open this account.")
+            # One answer for a wrong proof, no such account, a disabled one
+            # and one that never sent its proof: anyone can ask.
+            raise V2Error(401, "The recovery phrase does not open this account "
+                               "on this server. (If the account has not synced "
+                               "since SecretSpace 3.0, first sync it once from a "
+                               "device that still has it.)")
         with self._failure_lock:
             self._failures.pop(username.lower(), None)
         new_format = keyset_format(body["keyset"])
@@ -1510,7 +1742,7 @@ class AccountStore:
         found = {}
         for path in (self._audit_path() + ".1", self._audit_path()):
             try:
-                with open(path, encoding="utf-8") as f:
+                with self._audit_lock, open(path, encoding="utf-8") as f:
                     for text in f:
                         try:
                             line = json.loads(text)
@@ -1690,7 +1922,7 @@ class AccountStore:
         lines = []
         for path in (self._audit_path() + ".1", self._audit_path()):
             try:
-                with open(path, encoding="utf-8") as f:
+                with self._audit_lock, open(path, encoding="utf-8") as f:
                     for text in f:
                         try:
                             line = json.loads(text)
@@ -1747,6 +1979,18 @@ MAX_KEEPALIVE_CONNECTIONS = 64
 #: body was needed) is read away before the answer when it is at most this
 #: big, so the connection stays usable; a larger one ends the connection.
 KEEPALIVE_DRAIN_BYTES = 64 * 1024
+
+
+def accounts_of(sync) -> AccountStore:
+    """The sync server's AccountStore, made on first use from its store, so
+    a server set up in code (the tests, the clients' test copies) gets v2
+    without extra wiring."""
+    found = getattr(sync, "accounts", None)
+    if found is None:
+        found = sync.accounts = AccountStore(
+            sync.store.root, getattr(sync, "log_addresses", "full"),
+            getattr(sync, "log_days", 0))
+    return found
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1848,6 +2092,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _error(self, status: int, message: str) -> None:
         self._send(status, {"error": message})
+
+    def address_string(self) -> str:
+        """The client's address as the log may hold it."""
+        return logged_address(self.client_address[0], getattr(
+            self.server, "log_addresses", "full")) or "-"
 
     def log_message(self, fmt, *args):
         """
@@ -2082,13 +2331,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @property
     def accounts(self) -> AccountStore:
-        # Made on first use from the store, so a server set up in code
-        # (the tests, the clients' test copies) gets v2 without extra wiring.
-        found = getattr(self.server, "accounts", None)
-        if found is None:
-            found = AccountStore(self.server.store.root)
-            self.server.accounts = found
-        return found
+        return accounts_of(self.server)
 
     def _bearer(self) -> str:
         header = self.headers.get("Authorization", "")
@@ -2105,15 +2348,29 @@ class Handler(BaseHTTPRequestHandler):
         except V2Error as e:
             return self._error(e.status, str(e))
 
+    def _within(self, limit: AddressLimit) -> None:
+        """Count one try of this address against ``limit``; 429 when it has
+        none left, before anything is read or looked up."""
+        address = self.client_address[0]
+        if limit.take(address):
+            return
+        if limit.first_refusal(address):
+            self.accounts.audit(None, "address_paused", "", address)
+        raise V2Error(429, TOO_MANY_FROM_ADDRESS)
+
     def _v2_route(self, method, parts):
         accounts = self.accounts
         route = (method, parts[0] if parts else "", len(parts))
 
         # -- no login needed ---------------------------------------------------
+        # Limited per address: _within counts the try, and give_back takes it
+        # off the count again where it did not fail.
         if route == ("GET", "prelogin", 2):
+            self._within(accounts.lookups)
             return self._send(200, accounts.prelogin(parts[1]))
         address = self.client_address[0]
         if route == ("POST", "login", 1):
+            self._within(accounts.tries)
             body = self._read_body()
             if body is None:
                 return None
@@ -2122,14 +2379,19 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 reply = accounts.login(body)
             except V2Error as e:
+                if e.status == 429:         # the name's own pause
+                    accounts.tries.give_back(address)
                 accounts.audit(None, "login_failed", tried, address,
                                status=e.status)
                 raise
+            accounts.tries.give_back(address)
             accounts.audit(None, "login", reply["username"], address)
             return self._send(200, reply)
         if route == ("GET", "recovery", 2):
+            self._within(accounts.lookups)
             return self._send(200, accounts.recovery_copy(parts[1]))
         if route == ("POST", "recovery", 1):
+            self._within(accounts.tries)
             body = self._read_body()
             if body is None:
                 return None
@@ -2138,12 +2400,16 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 done = accounts.recover(body)
             except V2Error as e:
+                if e.status == 429:
+                    accounts.tries.give_back(address)
                 accounts.audit(None, "recovery_failed", tried, address,
                                status=e.status)
                 raise
+            accounts.tries.give_back(address)
             accounts.audit(None, "account_recovered", done["username"], address)
             return self._send(200, done)
         if route == ("POST", "accounts", 1):
+            self._within(accounts.tries)
             # The sign-up code: the one an admin set, else the server's token
             # (whoever was given it may make an account here).
             signup = accounts.signup()
@@ -2162,6 +2428,7 @@ class Handler(BaseHTTPRequestHandler):
             if body is None:
                 return None
             made = accounts.create_account(body)
+            accounts.tries.give_back(address)
             accounts.audit(None, "account_created", made["username"], address)
             return self._send(201, made)
 
@@ -2423,8 +2690,9 @@ RELEASE_REPOS = {"linux": "usermaneGermane/SecretSpace-Server-Linux",
 BACKUP_NAME = re.compile(r"secretspace-backup-\d{8}T\d{6}Z\.tar\.gz")
 
 #: The privileged helper: the only actions it takes.
-HELPER_ACTIONS = ("set-port", "set-admin-networks", "firewall-allow",
-                  "firewall-remove", "tls-new", "update", "restart")
+HELPER_ACTIONS = ("set-port", "set-admin-networks", "set-log",
+                  "firewall-allow", "firewall-remove", "tls-new", "update",
+                  "restart")
 #: set-admin-networks: at most this many networks, in at most this many
 #: characters, written with nothing but these (no space, no dash, no letter
 #: past f: nothing a command line could take for an option or a word).
@@ -2485,6 +2753,8 @@ def check_helper_request(action, args) -> list:
     - set-admin-networks CIDRS: who may open the admin page, one argument
       of comma-separated networks (check_admin_networks), as
       "10.0.0.0/8,192.168.1.0/24";
+    - set-log full|short|off DAYS: the addresses in the logs, and the days
+      the audit logs keep their lines (0 = no limit);
     - firewall-allow CIDR / firewall-remove CIDR: one IPv4 address or
       network, never everyone (/0);
     - tls-new [HOST]: a new certificate, also for HOST (an IP address or a
@@ -2512,6 +2782,11 @@ def check_helper_request(action, args) -> list:
         if len(args) != 1:
             raise ValueError("set-admin-networks takes one list of networks.")
         return [",".join(str(n) for n in check_admin_networks(args[0]))]
+    if action == "set-log":
+        if len(args) != 2:
+            raise ValueError("set-log takes full, short or off, and a number "
+                             "of days.")
+        return [check_log_addresses(args[0]), str(check_log_days(args[1]))]
     if action in ("firewall-allow", "firewall-remove"):
         if len(args) != 1 or not re.fullmatch(r"[0-9./]{7,18}", args[0]):
             raise ValueError(f"{action} takes one IPv4 address or network, "
@@ -3945,11 +4220,7 @@ class AdminState:
 
     @property
     def accounts(self) -> AccountStore:
-        found = getattr(self.sync, "accounts", None)
-        if found is None:
-            found = AccountStore(self.sync.store.root)
-            self.sync.accounts = found
-        return found
+        return accounts_of(self.sync)
 
     def setting(self, name: str) -> str:
         """A sync.env setting, read fresh (the helper may have changed it),
@@ -3977,6 +4248,14 @@ class AdminHandler(BaseHTTPRequestHandler):
         return self.client_address[0]
 
     # -- plumbing -----------------------------------------------------------
+    def _logged_address(self) -> str:
+        """``address`` as a log may hold it."""
+        return logged_address(self.address, getattr(
+            self.state.sync, "log_addresses", "full"))
+
+    def address_string(self) -> str:
+        return self._logged_address() or "-"
+
     def log_message(self, fmt, *args):
         line = "admin %s - %s" % (self.address_string(), fmt % args)
         sys.stderr.write(line + "\n")
@@ -4480,7 +4759,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         args = [str(form[key]).strip() for key in ("arg1", "arg2")
                 if str(form.get(key, "")).strip()]
         back = "/admin/status" if action in ("update", "restart") \
-            else "/admin/network"
+            else "/admin/log" if action == "set-log" else "/admin/network"
         try:
             if action == "set-admin-networks":
                 # Only through Allowed networks, which checks the admin
@@ -4493,7 +4772,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         problem = self._reask(session, form.get("password", ""))
         if problem:
             return self._done(session, problem, back, True)
-        return self._call_helper(session, action, args, back)
+        return self._call_helper(session, action, args, back, then=(
+            " The server restarts now: log in again in a minute."
+            if action == "set-log" else ""))
 
     def _post_admin_networks(self, session, form, path):
         """Allowed networks: a new admin_networks list, through the helper
@@ -4526,7 +4807,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         try:
             reply = self.state.helper.call({"action": action, "args": args,
                                             "admin": session["name"],
-                                            "address": self.address})
+                                            "address": self._logged_address()})
         except HelperError as e:
             self._audit(session, "admin_helper", action=action, args=args,
                         ok=False)
@@ -5053,6 +5334,7 @@ class AdminHandler(BaseHTTPRequestHandler):
         "account_recovered": "recovered the account",
         "recovery_failed": "tried to recover the account",
         "recovery_phrase_changed": "changed the recovery phrase",
+        "address_paused": "too many tries from one address: it has to wait",
         "admin_login": "logged in to this page",
         "admin_login_failed": "tried to log in to this page",
         "admin_login_paused": "was paused: too many failed logins to this page",
@@ -5082,6 +5364,7 @@ class AdminHandler(BaseHTTPRequestHandler):
     HELPER_WORDS = {"update": "update the server", "restart": "restart the server",
                     "set-port": "change a port",
                     "set-admin-networks": "change who may open this page",
+                    "set-log": "change what the logs keep",
                     "firewall-allow": "let an address in",
                     "firewall-remove": "stop letting an address in",
                     "tls-new": "make a new certificate"}
@@ -5142,6 +5425,52 @@ class AdminHandler(BaseHTTPRequestHandler):
             lines.append(line)
         return kind, text, lines
 
+    #: The log_addresses settings, as the Log page says them.
+    ADDRESS_WORDS = {
+        "full": "In full",
+        "short": "Shortened: the network only (192.168.1.0)",
+        "off": "Not written"}
+
+    def _log_settings(self, session) -> str:
+        """What the logs keep: the addresses in them, and for how long."""
+        accounts = self.state.accounts
+        mode, days = accounts.log_addresses, accounts.log_days
+        options = "".join(
+            f'<option value="{key}"{" selected" if key == mode else ""}>'
+            f"{_e(words)}</option>" for key, words in self.ADDRESS_WORDS.items())
+        kept = _plural(days, "day") if days else \
+            "No limit of days (only the size of the files)"
+        return (
+            '<section class="card hold" id="keeps"><h2>What the logs keep</h2>'
+            '<dl class="kv"><dt>Addresses of devices</dt>'
+            f"<dd>{_e(self.ADDRESS_WORDS[mode])}</dd>"
+            "<dt>Lines of this log and of the vaults' logs</dt>"
+            f"<dd>{_e(kept)}</dd></dl>"
+            f'<div class="acts">{_toggle("Change…")}</div>' +
+            _panel(
+                "<p>Addresses: for every log line written from now on. "
+                "<b>Older lines are not rewritten.</b> The limits on failed "
+                "logins and this page's own logins still use the real "
+                "address, in memory only.</p>"
+                "<p>Days: older lines are <b>removed for good</b> when the "
+                "server starts and then once a day; 0 keeps them until the "
+                "files reach their size. Backups made earlier keep their "
+                "copy.</p>"
+                "<p>Saving restarts the server: log in again in a minute. "
+                "Asks for your password.</p>" +
+                self._helper_form(
+                    session, "set-log",
+                    '<label>Addresses in the logs <select name="arg1">'
+                    f"{options}</select></label>"
+                    '<label>Days to keep lines (0: no limit) <input '
+                    'name="arg2" required inputmode="numeric" size="7" '
+                    f'maxlength="4" value="{days}"></label>',
+                    "Save",
+                    confirm="Save what the logs keep? Log lines older than "
+                            "the days you typed are removed for good (0: "
+                            "none). The server restarts."),
+                cancel="/admin/log") + "</section>")
+
     def _log(self, session):
         kind, text, lines = self._log_lines()
         query = urllib.parse.urlencode({"kind": kind, "q": text})
@@ -5185,7 +5514,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 "request lines, newest first, for troubleshooting.</p>"
                 f"<pre>{_e(chr(10).join(access)) or 'None yet.'}</pre></details>"
                 '<p class="foot">Times are UTC; hover a time for the exact '
-                "second.</p>")
+                "second.</p>" + self._log_settings(session))
         csv_link = (f'<a class="btn" href="/admin/log.csv?{_e(query)}">'
                     "Download CSV</a>")
         return self._page("Log", body, session, "log", action=csv_link,
@@ -5481,6 +5810,7 @@ def make_admin_server(sync, host: str, state: AdminState) -> "SyncServer":
     httpd.admin = state
     httpd.ssl_context = sync.ssl_context
     httpd.tls_cert = getattr(sync, "tls_cert", None)
+    httpd.log_addresses = getattr(sync, "log_addresses", "full")
     return httpd
 
 
@@ -5508,6 +5838,47 @@ def resolve_admin(args, environ=None):
         print(f"{e} The admin page is off.")
         return 0, []
     return port, networks
+
+
+def resolve_log(args, environ=None):
+    """(addresses, days) the logs keep: a flag wins, then
+    $SECRETSPACE_LOG_ADDRESSES / $SECRETSPACE_LOG_DAYS, then "full" and 0.
+    A bad value never stops the server, and is taken as the one that does no
+    harm: no addresses written, no lines removed."""
+    environ = os.environ if environ is None else environ
+
+    def value(flag, name):
+        given = getattr(args, flag, None)
+        return given if given is not None else env_setting(environ, name)
+    try:
+        addresses = check_log_addresses(value("log_addresses", "LOG_ADDRESSES"))
+    except ValueError as e:
+        print(f"{e} Until that is set right, the logs hold no addresses.")
+        addresses = "off"
+    try:
+        days = check_log_days(value("log_days", "LOG_DAYS"))
+    except ValueError as e:
+        print(f"{e} Until that is set right, no log lines are removed.")
+        days = 0
+    return addresses, days
+
+
+def start_pruning(accounts, sleep=time.sleep) -> None:
+    """With log_days set: remove older audit lines now and once a day, in a
+    thread of its own."""
+    def run():
+        while True:
+            try:
+                removed = accounts.prune_audit()
+                if removed:
+                    print(f"Removed {_plural(removed, 'audit log line')} "
+                          f"older than {_plural(accounts.log_days, 'day')}.")
+                    sys.stdout.flush()
+            except Exception:           # never the end of the thread
+                traceback.print_exc()
+            sleep(LOG_PRUNE_SECONDS)
+    if accounts.log_days:
+        threading.Thread(target=run, daemon=True, name="log-days").start()
 
 
 def start_admin(httpd, args) -> None:
@@ -5663,6 +6034,9 @@ class SyncServer(ThreadingHTTPServer):
 
     ssl_context = None
     tls_cert = None
+    #: What the logs keep (resolve_log).
+    log_addresses = "full"
+    log_days = 0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -5672,6 +6046,14 @@ class SyncServer(ThreadingHTTPServer):
         # Connections open now (MAX_KEEPALIVE_CONNECTIONS).
         self.open_connections = 0
         self._open_lock = threading.Lock()
+
+    def handle_error(self, request, client_address):
+        """An error in a connection's thread, to the log. (Not the standard
+        one, which writes the address whatever log_addresses says.)"""
+        address = logged_address(client_address[0], self.log_addresses) or "-"
+        sys.stderr.write(f"Error while answering {address}:\n"
+                         f"{traceback.format_exc()}")
+        sys.stderr.flush()
 
     def finish_request(self, request, client_address):
         with self._open_lock:
@@ -5850,6 +6232,14 @@ def main(argv=None):
                         help="who may open the admin page, comma-separated "
                              "(default: $SECRETSPACE_ADMIN_NETWORKS, else "
                              "loopback and the private ranges)")
+    parser.add_argument("--log-addresses", metavar="HOW",
+                        help="the clients' addresses in every log: full, "
+                             "short (the network only) or off (default: "
+                             "$SECRETSPACE_LOG_ADDRESSES, else full)")
+    parser.add_argument("--log-days", metavar="N",
+                        help="remove lines of the audit logs older than N "
+                             "days (default: $SECRETSPACE_LOG_DAYS, else 0: "
+                             "never)")
     parser.add_argument("--settings", metavar="FILE",
                         help="sync.env, read by the admin page to show the "
                              "firewall settings")
@@ -5874,6 +6264,7 @@ def main(argv=None):
     httpd.store = Store(args.store)
     httpd.token = token
     os.makedirs(httpd.store.root, exist_ok=True)
+    httpd.log_addresses, httpd.log_days = resolve_log(args)
 
     scheme = "http"
     cert, key = resolve_tls(args)
@@ -5887,6 +6278,7 @@ def main(argv=None):
                      "command, or check that this user can read them.")
         scheme = "https"
     start_admin(httpd, args)
+    start_pruning(accounts_of(httpd))
 
     # flush: under systemd stdout is a pipe and fully buffered, so without it
     # these lines never reach the journal while the server is running -- and
@@ -5898,6 +6290,10 @@ def main(argv=None):
               "either way, but logins travel in the clear -- fine on "
               "a home network or VPN you trust; the setup's `tls` command "
               "turns HTTPS on.")
+    if (httpd.log_addresses, httpd.log_days) != ("full", 0):
+        print(f"Logs: addresses {httpd.log_addresses}, audit log lines kept " +
+              (_plural(httpd.log_days, "day") if httpd.log_days else
+               "with no limit of days") + ".")
     sys.stdout.flush()
     try:
         httpd.serve_forever()

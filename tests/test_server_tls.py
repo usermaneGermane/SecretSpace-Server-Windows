@@ -134,7 +134,7 @@ def test_the_api_works_over_https(https_server):
         f"https://127.0.0.1:{https_server.port}/v2/prelogin/alice")
     with urllib.request.urlopen(request, context=pinned(https_server.cert),
                                 timeout=5) as reply:
-        assert json.loads(reply.read())["username"] == "alice"
+        assert json.loads(reply.read())["username"].lower() == "alice"
 
 
 @pytest.mark.parametrize("flags,environ,expected", [

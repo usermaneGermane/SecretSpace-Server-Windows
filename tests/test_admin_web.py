@@ -1158,9 +1158,26 @@ def test_check_for_update_only_when_asked(admin, monkeypatch):
     assert admin.last("admin_update_check")["by"] == ADMIN
 
 
+@pytest.mark.parametrize("own, newest, out", [
+    ("5.1.9", "5.1.10", True), ("5.1.10", "5.1.9", False),
+    ("5.1.10", "5.1.10", False), ("5.1.10", "5.1.11", True)])
+def test_a_two_digit_version_is_compared_as_numbers(admin, monkeypatch, own,
+                                                    newest, out):
+    monkeypatch.setattr(secretspace_server, "SERVER_VERSION", own)
+    admin.state.latest_release = lambda platform: {"version": newest, "url": ""}
+    browser = admin.browser()
+    browser.post("/admin/status/check-update")
+    page = browser.get("/admin/status")[2]
+    assert (f"{newest} is out" in page) is out
+    assert ("(the newest, checked today " in page) is not out
+
+
 def test_version_order():
     assert secretspace_server.version_tuple("v5.10.0") > \
         secretspace_server.version_tuple("5.9.9")
+    # As text "5.1.10" comes before "5.1.9".
+    assert secretspace_server.version_tuple("v5.1.10") > \
+        secretspace_server.version_tuple("5.1.9")
     assert secretspace_server.version_tuple("nonsense") == ()
 
 

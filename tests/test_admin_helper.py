@@ -77,8 +77,8 @@ def test_everything_else_is_refused(action, args):
 
 def test_the_allow_list_is_exactly_the_designs():
     assert secretspace_server.HELPER_ACTIONS == (
-        "set-port", "set-admin-networks", "firewall-allow", "firewall-remove",
-        "tls-new", "update", "restart")
+        "set-port", "set-admin-networks", "set-log", "firewall-allow",
+        "firewall-remove", "tls-new", "update", "restart")
 
 
 # --- set-admin-networks (5.1.6) -----------------------------------------------------
@@ -400,6 +400,19 @@ def test_windows_update_when_up_to_date(tmp_path):
         FakeSystem(), str(tmp_path), fetch=release("5.1.0"),
         launch=launched.append, current="5.1.0")
     assert done and "Up to date" in message and launched == []
+
+
+@pytest.mark.parametrize("newest, current, runs", [
+    ("5.1.10", "5.1.9", True), ("5.1.9", "5.1.10", False),
+    ("5.1.10", "5.1.10", False), ("5.2.0", "5.1.10", True)])
+def test_windows_update_compares_versions_as_numbers(tmp_path, newest, current,
+                                                     runs):
+    launched = []
+    done, message = secretspace_setup.update_windows(
+        FakeSystem(), str(tmp_path), fetch=release(newest),
+        launch=launched.append, current=current)
+    assert done and bool(launched) is runs
+    assert ("Up to date" in message) is not runs
 
 
 def test_windows_update_offline(tmp_path):
