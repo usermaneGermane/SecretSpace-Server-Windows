@@ -1230,9 +1230,9 @@ class AccountStore:
             # One answer for a wrong proof, no such account, a disabled one
             # and one that never sent its proof: anyone can ask.
             raise V2Error(401, "The recovery phrase does not open this account "
-                               "on this server. (An account that has not synced "
-                               "since SecretSpace 3.0 must first sync once from "
-                               "a device that still has it.)")
+                               "on this server. (If the account has not synced "
+                               "since SecretSpace 3.0, first sync it once from a "
+                               "device that still has it.)")
         with self._failure_lock:
             self._failures.pop(username.lower(), None)
         new_format = keyset_format(body["keyset"])

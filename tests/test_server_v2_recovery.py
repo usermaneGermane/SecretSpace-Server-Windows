@@ -502,7 +502,7 @@ def test_an_account_without_a_proof_is_401_and_says_to_sync_once(server, alice):
     and told anyone that the account exists."""
     before = read_bytes(account_file(server))
     status, _, body = recover(server, recover_body(alice, new_proof()))
-    assert status == 401 and "must first sync once" in body["error"]
+    assert status == 401 and "sync it once" in body["error"]
     assert body == recover(server, recover_body(Account("ghost"), new_proof()))[2]
     assert read_bytes(account_file(server)) == before
 
