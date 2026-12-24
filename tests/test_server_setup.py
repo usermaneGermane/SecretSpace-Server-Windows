@@ -690,27 +690,28 @@ def test_from_source_the_task_runs_secretspace_server_py():
 
 def test_the_menu_offers_network_port_and_the_token(tmp_path):
     run_setup(tmp_path, argv=["setup", "--host", "10.8.0.1", "--port", "9000"])
-    out, _ = run_setup(tmp_path, answers=["6"], argv=["menu"])
+    out, _ = run_setup(tmp_path, answers=["7"], argv=["menu"])
     assert "Listening on 10.8.0.1:9000" in out
     assert "1) Change network, port or allowed addresses" in out
     assert "2) Replace the token" in out
     assert "3) Show the token" in out
     assert "4) Turn HTTPS on (a new certificate)" in out
     assert "5) Admin web page (admins, port)" in out
-    assert "6) Close" in out
+    assert "6) What the logs keep (addresses, days)" in out
+    assert "7) Close" in out
 
 
 def test_the_menu_replaces_the_token(tmp_path):
     run_setup(tmp_path, argv=["setup", "--host", "10.8.0.1", "--port", "9000"])
     old = (tmp_path / "token").read_text().strip()
-    out, _ = run_setup(tmp_path, answers=["2", "y", "6"], argv=["menu"])
+    out, _ = run_setup(tmp_path, answers=["2", "y", "7"], argv=["menu"])
     new = (tmp_path / "token").read_text().strip()
     assert new != old and new in out
 
 
 def test_the_menu_changes_the_port_then_comes_back(tmp_path):
     run_setup(tmp_path, argv=["setup", "--host", "10.8.0.1", "--port", "9000"])
-    out, _ = run_setup(tmp_path, answers=["1", "", "9443", "", "3", "6"],
+    out, _ = run_setup(tmp_path, answers=["1", "", "9443", "", "3", "7"],
                        argv=["menu"])
     assert secretspace_setup.read_env(tmp_path / "sync.env")["SECRETSPACE_PORT"] == \
         "9443"
@@ -720,14 +721,14 @@ def test_the_menu_changes_the_port_then_comes_back(tmp_path):
 
 
 def test_the_menu_shows_a_problem_and_carries_on(tmp_path):
-    out, _ = run_setup(tmp_path, answers=["3", "6"], argv=["menu"])
+    out, _ = run_setup(tmp_path, answers=["3", "7"], argv=["menu"])
     assert "Not set up yet." in out
     assert "no token yet" in out           # show-token stopped; menu did not
 
 
 def test_the_menu_asks_again_after_a_wrong_choice(tmp_path):
-    out, _ = run_setup(tmp_path, answers=["9", "x", "6"], argv=["menu"])
-    assert out.count("Type a number from 1 to 6.") == 2
+    out, _ = run_setup(tmp_path, answers=["9", "x", "7"], argv=["menu"])
+    assert out.count("Type a number from 1 to 7.") == 2
 
 
 def test_the_menu_closes_on_end_of_input(tmp_path):
@@ -744,7 +745,7 @@ def test_the_menu_does_not_add_a_second_press_enter(tmp_path):
     asked = []
     secretspace_setup.main(["--config-dir", str(tmp_path), "--platform", "linux",
                         "--pause", "menu"],
-                       ask=lambda prompt: asked.append(prompt) or "6",
+                       ask=lambda prompt: asked.append(prompt) or "7",
                        say=lambda line: None, run=FakeSystem())
     assert asked == ["Choice: "]
 

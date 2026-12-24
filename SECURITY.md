@@ -86,6 +86,18 @@ Out of scope, because SecretSpace does not claim to protect against them:
 
 If you are not sure whether something is in scope, report it anyway.
 
+## What the server logs
+
+The server writes down who connected, when and from which address: a line per
+request, and audit lines for logins, changes to accounts and vaults, and what
+the web admins do. It never logs passwords, keys, tokens or anything from
+inside a vault. An admin can shorten the addresses or leave them out, and can
+have audit lines removed after a number of days; by default addresses are in
+full and no line is removed for its age. On Linux the request lines are in the
+systemd journal, which has its own retention. Where each log is, how long it
+stays and how to change it is in the servers' README, under *What the server
+logs*.
+
 ## How SecretSpace is built
 
 The security design, the threat model and the known limits are written down

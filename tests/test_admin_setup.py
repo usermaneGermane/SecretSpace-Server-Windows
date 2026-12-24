@@ -176,7 +176,7 @@ def test_admin_needs_an_action():
 
 def test_the_menu_sets_a_password(tmp_path, owned):
     out, _ = run_setup(tmp_path, answers=["5", "password alice", PASSWORD,
-                                          PASSWORD, "5", "", "6"],
+                                          PASSWORD, "5", "", "7"],
                        argv=["menu"], platform="windows")
     assert "5) Admin web page (admins, port)" in out
     assert "Added the web admin alice" in out
@@ -185,11 +185,11 @@ def test_the_menu_sets_a_password(tmp_path, owned):
 
 def test_the_menu_shows_a_refusal_and_carries_on(tmp_path, owned):
     out, _ = run_setup(tmp_path, answers=["5", "port nonsense", "5", "frob x",
-                                          "6"],
+                                          "7"],
                        argv=["menu"], platform="windows")
     assert "is not a number" in out
     assert "Nothing changed: type password NAME" in out
-    assert "6) Close" in out
+    assert "7) Close" in out
 
 
 # --- admin port / networks ---------------------------------------------------------------

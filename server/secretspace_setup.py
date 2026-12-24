@@ -11,11 +11,14 @@ Linux (systemd):
                                                    # before the rename (below)
     sudo python3 secretspace_setup.py admin password NAME | remove NAME | list
     sudo python3 secretspace_setup.py admin port N | networks CIDRS|default
+    sudo python3 secretspace_setup.py log [--addresses full|short|off]
+                                          [--days N]
 
 Windows (SecretSpace-Server-Installer.exe runs the first one for you):
     SecretSpace-Server-Setup.exe [setup] | new-token | show-token | remove
     SecretSpace-Server-Setup.exe admin password NAME | remove NAME | list
     SecretSpace-Server-Setup.exe admin port N | networks CIDRS|default
+    SecretSpace-Server-Setup.exe log [--addresses full|short|off] [--days N]
 
 `setup` asks which address to listen on (listing this machine's networks)
 and which port, writes them to sync.env, creates the token if there is none
@@ -56,6 +59,11 @@ same by itself.
 one away, `admin list` shows them. Web admins are not SecretSpace accounts.
 `admin port N` moves the page (443 by default, 0 turns it off) and `admin
 networks` says who may open it (the private ranges by default).
+
+`log` says what the server's logs keep, or changes it: the addresses the
+devices connect from (`--addresses` full, short or off) and for how many days
+the lines of the audit logs stay (`--days`, 0 = no limit, the default). Both
+restart the server.
 
 `admin-helper` is the privileged helper of that page, run by the system:
 on Linux the secretspace-admin-helper service, on a Unix socket only the
@@ -127,10 +135,12 @@ LOCALHOST = "127.0.0.1"
 
 #: sync.env keys, without their prefix. ALLOW_FROM is the extra addresses
 #: let through the firewall: only the setup (and the admin page, to show
-#: them) reads it. ADMIN_PORT and ADMIN_NETWORKS are the admin web page's.
-SETTING_KEYS = ("HOST", "PORT", "ALLOW_FROM", "CERT", "KEY", "ADMIN_PORT",
-                "ADMIN_NETWORKS")
+#: them) reads it. ADMIN_PORT and ADMIN_NETWORKS are the admin web page's,
+#: LOG_ADDRESSES and LOG_DAYS say what the logs keep.
 ADMIN_KEYS = ("ADMIN_PORT", "ADMIN_NETWORKS")
+LOG_KEYS = ("LOG_ADDRESSES", "LOG_DAYS")
+SETTING_KEYS = ("HOST", "PORT", "ALLOW_FROM", "CERT", "KEY", *ADMIN_KEYS,
+                *LOG_KEYS)
 ALLOW_KEY = ENV_PREFIX + "ALLOW_FROM"
 #: What clears the list, typed at the question or given to --allow-from.
 NONE_WORDS = ("-", "none")
@@ -266,7 +276,7 @@ def read_settings(path):
 
 def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None, admin=None):
     """sync.env. ``tls``: (certificate, key) when HTTPS is on. ``admin``:
-    the admin page's settings that are set (admin_of)."""
+    the admin page's and the logs' settings that are set (admin_of)."""
     text = ("# SecretSpace sync server -- written by its setup.\n"
             "# Change it by running the setup again.\n"
             f"{prefix}HOST={host}\n"
@@ -277,17 +287,22 @@ def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None, admin=None):
     if tls:
         text += (f"# HTTPS (the setup's `tls` command).\n"
                  f"{prefix}CERT={tls[0]}\n{prefix}KEY={tls[1]}\n")
-    admin = {k: v for k, v in (admin or {}).items() if k in ADMIN_KEYS and v}
-    if admin:
-        text += "# The admin web page (the setup's `admin port|networks`).\n"
-        text += "".join(f"{prefix}{k}={admin[k]}\n" for k in ADMIN_KEYS
-                        if k in admin)
+    for keys, comment in (
+            (ADMIN_KEYS, "The admin web page (the setup's `admin "
+                         "port|networks`)."),
+            (LOG_KEYS, "What the logs keep (the setup's `log`).")):
+        lines = [f"{prefix}{k}={admin[k]}\n" for k in keys
+                 if (admin or {}).get(k)]
+        if lines:
+            text += f"# {comment}\n" + "".join(lines)
     return text
 
 
 def admin_of(settings):
-    """The admin page's settings in read_settings, to write back."""
-    return {k: settings[k] for k in ADMIN_KEYS if settings.get(k)}
+    """The admin page's and the logs' settings in read_settings, to write
+    back."""
+    return {k: settings[k] for k in (*ADMIN_KEYS, *LOG_KEYS)
+            if settings.get(k)}
 
 
 def admin_port_of(settings):
@@ -591,7 +606,11 @@ def task_arguments(config_dir, host, port, prefix=(), tls=None, admin=None):
         *(["--admin-port", str(admin["ADMIN_PORT"])]
           if admin.get("ADMIN_PORT") else []),
         *(["--admin-networks", admin["ADMIN_NETWORKS"]]
-          if admin.get("ADMIN_NETWORKS") else [])])
+          if admin.get("ADMIN_NETWORKS") else []),
+        *(["--log-addresses", admin["LOG_ADDRESSES"]]
+          if admin.get("LOG_ADDRESSES") else []),
+        *(["--log-days", str(admin["LOG_DAYS"])]
+          if admin.get("LOG_DAYS") else [])])
 
 
 def register_task(run, program, arguments):
@@ -1529,6 +1548,73 @@ def cmd_admin(args, ask=input, say=print, run=_run):
 
 
 # ---------------------------------------------------------------------------
+# What the logs keep
+# ---------------------------------------------------------------------------
+def say_log(mode, days, say):
+    say({"full": "Addresses in the logs: in full.",
+         "short": "Addresses in the logs: shortened to the network "
+                  "(192.168.1.0).",
+         "off": "Addresses in the logs: not written."}[mode])
+    say(f"Lines of the audit logs: kept {days} days." if days else
+        "Lines of the audit logs: no limit of days, only the size of the "
+        "files.")
+
+
+def cmd_log(args, ask=input, say=print, run=_run):
+    """What the logs keep: shown, or changed with --addresses and --days.
+    From the menu it shows them and asks."""
+    env_path = os.path.join(args.config_dir, "sync.env")
+    settings = read_settings(env_path)
+    if "HOST" not in settings or "PORT" not in settings:
+        sys.exit("Run the setup first: there is no sync.env yet.")
+    addresses, days = args.addresses, args.days
+    # A value in the file that is not one counts as the server takes it.
+    old = secretspace_server.resolve_log(argparse.Namespace(
+        log_addresses=settings.get("LOG_ADDRESSES", ""),
+        log_days=settings.get("LOG_DAYS", "")), {})
+    if addresses is None and days is None:
+        say_log(*old, say)
+        if args.command != "menu":
+            return
+        addresses = ask(f"Addresses: full, short or off [{old[0]}]: ").strip() \
+            or old[0]
+        days = ask("Days to keep the lines of the audit logs, 0 = no limit "
+                   f"[{old[1]}]: ").strip() or str(old[1])
+    try:
+        mode = old[0] if addresses is None else \
+            secretspace_server.check_log_addresses(addresses)
+        kept = old[1] if days is None else \
+            secretspace_server.check_log_days(days)
+    except ValueError as e:
+        sys.exit(f"{e} Nothing changed.")
+    keep = {**admin_of(settings), "LOG_ADDRESSES": mode, "LOG_DAYS": str(kept)}
+    # The defaults are not written: sync.env then stays as it was before.
+    if mode == "full":
+        del keep["LOG_ADDRESSES"]
+    if not kept:
+        del keep["LOG_DAYS"]
+    if keep == admin_of(settings):
+        say_log(mode, kept, say)
+        say("Nothing changed.")
+        return
+    allow, _ = check_allow(settings.get("ALLOW_FROM"))
+    write_atomic(env_path, render_env(settings["HOST"], settings["PORT"],
+                                      allow or [], tls=tls_of(settings),
+                                      admin=keep).encode())
+    if args.platform != "windows":
+        os.chmod(env_path, 0o644)
+    say_log(mode, kept, say)
+    if mode != old[0]:
+        say("That is for lines written from now on: older lines are not "
+            "rewritten.")
+    if kept:
+        say("Older lines are removed when the server starts, and then once "
+            "a day.")
+    say(restart_server(run, args.platform, args.config_dir,
+                       read_settings(env_path), not args.defer_restart))
+
+
+# ---------------------------------------------------------------------------
 # The admin page's privileged helper
 # ---------------------------------------------------------------------------
 HELPER_SERVICE = "secretspace-admin-helper"
@@ -1696,6 +1782,9 @@ def helper_dispatch(request, config_dir, platform, run=_run, setup=None,
         return answer(setup_command(["admin", "port", port]), restart)
     if action == "set-admin-networks":
         return answer(setup_command(["admin", "networks", args[0]]), restart)
+    if action == "set-log":
+        return answer(setup_command(["log", "--addresses", args[0],
+                                     "--days", args[1]]), restart)
     if action in ("firewall-allow", "firewall-remove"):
         settings = read_settings(os.path.join(config_dir, "sync.env"))
         if "HOST" not in settings or "PORT" not in settings:
@@ -1733,7 +1822,9 @@ def helper_dispatch(request, config_dir, platform, run=_run, setup=None,
 def _log_helper(request, reply):
     """One line per request, to the journal (Linux) or the task's log."""
     who = request.get("admin", "?") if isinstance(request, dict) else "?"
-    where = request.get("address", "?") if isinstance(request, dict) else "?"
+    # As the server sends it: shortened or empty when its logs are to be so.
+    where = (request.get("address", "?") or "-") \
+        if isinstance(request, dict) else "?"
     what = request.get("action", "?") if isinstance(request, dict) else "?"
     print(f"{secretspace_server.utc_now()} {what} "
           f"{json.dumps(request.get('args', []) if isinstance(request, dict) else [])} "
@@ -1970,7 +2061,8 @@ MENU = (("Change network, port or allowed addresses", "setup"),
         ("Replace the token (sign-up code)", "new-token"),
         ("Show the token (sign-up code)", "show-token"),
         ("Turn HTTPS on (a new certificate)", "tls"),
-        ("Admin web page (admins, port)", "admin"))
+        ("Admin web page (admins, port)", "admin"),
+        ("What the logs keep (addresses, days)", "log"))
 
 
 def cmd_menu(args, ask=input, say=print, run=_run):
@@ -2015,7 +2107,8 @@ def cmd_menu(args, ask=input, say=print, run=_run):
 COMMANDS = {"setup": cmd_setup, "new-token": cmd_new_token,
             "show-token": cmd_show_token, "remove": cmd_remove,
             "menu": cmd_menu, "migrate": cmd_migrate, "tls": cmd_tls,
-            "admin": cmd_admin, "admin-helper": cmd_admin_helper}
+            "admin": cmd_admin, "log": cmd_log,
+            "admin-helper": cmd_admin_helper}
 
 
 def is_admin(platform):
@@ -2113,6 +2206,14 @@ def parse_args(argv):
     admin_sub.add_parser("networks", help="who may open the page: CIDRs, "
                          "comma-separated, or default (the private "
                          "ranges)").add_argument("name", metavar="CIDRS")
+    log = sub.add_parser("log", help="what the logs keep: show it, or "
+                         "change it")
+    log.add_argument("--addresses", metavar="HOW",
+                     help="the addresses devices connect from: full, short "
+                          "(the network only) or off")
+    log.add_argument("--days", metavar="N",
+                     help="remove audit log lines older than N days; 0 = no "
+                          "limit")
     # The admin page's privileged helper: the system runs it, not a person.
     helper = sub.add_parser("admin-helper")
     helper.add_argument("--socket", help=argparse.SUPPRESS)
@@ -2121,7 +2222,7 @@ def parse_args(argv):
                         allow_from=None, yes=False, dry_run=False, undo=False,
                         root="", action=None, admin_action=None, name=None,
                         store=None, password_stdin=False, add_name=None,
-                        socket=None)
+                        socket=None, addresses=None, days=None)
     args = parser.parse_args(argv)
     args.default_dir = args.config_dir is None
     if args.config_dir is None:

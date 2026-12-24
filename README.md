@@ -72,6 +72,20 @@ have their own repositories:
 | **SecretSpace-Server-Windows** (this one) | the server for Windows |
 | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | the same server for Linux, run by systemd |
 
+## New in 5.1.10: what the logs keep, and who can ask
+
+- **The logs can hold less.** The addresses devices connect from can be
+  shortened to their network or left out, and audit log lines can be removed
+  after a number of days. By default nothing changes. See
+  [What the server logs](#what-the-server-logs).
+- **A stranger learns less about account names.** The calls that need no
+  login now answer alike, and take about as long, whether or not a name has
+  an account.
+- **One address can only try so often.** Failed logins, recoveries and
+  sign-ups, and questions about names, are limited per address as well as per
+  name. A device that syncs is never counted. See
+  [Limits on trying](#limits-on-trying).
+
 ## New in 5.1.9: the old 2.x sync is gone
 
 The routes of SecretSpace 2.x, where one token shared by everyone opened
@@ -195,7 +209,8 @@ the token then opens nothing.
 
 To check it worked, a `vault.enc` in
 `C:\ProgramData\SecretSpace Server\store\_v2\vaults\<id>\` appears after the first sync, and the server log shows the requests. The log
-records usernames and status codes — never the vault, never the token.
+records addresses, usernames and status codes — never the vault, never the
+token. See [What the server logs](#what-the-server-logs).
 
 ## Changing the network, port or token
 
@@ -208,7 +223,8 @@ administrator rights) and it shows where the server listens now, then:
   3) Show the token (sign-up code)
   4) Turn HTTPS on (a new certificate)
   5) Admin web page (admins, port)
-  6) Close
+  6) What the logs keep (addresses, days)
+  7) Close
 ```
 
 After each choice the menu comes back, so you can change the port and then
@@ -217,7 +233,7 @@ a shortcut for each, and one to open the **server log**. From an
 administrator terminal, each one directly:
 
 ```
-"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" setup | show-token | new-token
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" setup | show-token | new-token | log
 ```
 
 For a script, skip the questions: `… setup --host 0.0.0.0 --port 9443`.
@@ -276,7 +292,7 @@ HTTPS on** in the menu).
 | Vaults | your own label for it, its short id, its owner, whom it is shared with (and their roles), size, last change, a badge when a key is not post-quantum yet — not the name, which is encrypted on the devices | find by label, id or member, label it, take a member out, delete a vault (kept in `_v2\deleted`) |
 | Sign-up | open or closed, the code | a new code, copy the code, close (or open) sign-up, show the token while it is the code |
 | Web admins | names, last login | add, change a password, remove (not yourself) |
-| Log | sign-ins, failed logins, every admin action, by day; the last 50 web requests, folded | show everything, sign-ins, failed or admin actions; search by name, address or action; download as CSV |
+| Log | sign-ins, failed logins, every admin action, by day; the last 50 web requests, folded; what the logs keep | show everything, sign-ins, failed or admin actions; search by name, address or action; download as CSV; change what the logs keep (5.1.10) |
 | Network and HTTPS | the sync port, the page's port, the certificate (expiry, names, SHA-256), who may open the page (admin networks), extra firewall addresses | change a port, change who may open the page (5.1.6), let an address in or out, make a new certificate (every device then needs the new certificate file) |
 | Backups | the backups in `C:\ProgramData\SecretSpace Server\backups` | make one now, delete old ones |
 
@@ -358,7 +374,8 @@ admin log (`admin_networks_set`).
   page itself (its `Origin`).
 - 5 failed logins in 15 minutes, per address and per name, pause logging in:
   30 seconds, doubling with each further failure. Failed logins are logged.
-- Every change is in the log, with the admin's name and address.
+- Every change is in the log, with the admin's name and address (the address
+  as [the log settings](#what-the-server-logs) say).
 - What needs administrator rights — a port, the firewall, a new
   certificate, an update, a restart — asks for your password again first.
 
@@ -374,6 +391,7 @@ them as the setup's own commands — never a shell:
 |---|---|
 | `set-port sync N` / `set-port admin N` | the sync port (1024–65535) or the page's (0 = off), then a restart |
 | `set-admin-networks CIDRS` | who may open the page (5.1.6): one argument, up to 16 comma-separated IPv4/IPv6 networks such as `10.0.0.0/8,192.168.1.0/24`, only the characters `0-9 a-f A-F : . / ,`, never everyone (`/0`); runs `admin networks`, then a restart |
+| `set-log full\|short\|off DAYS` | what the logs keep (5.1.10): the addresses, and the days of the audit lines, 0 (no limit) to 3650; runs the setup's `log`, then a restart |
 | `firewall-allow CIDR` / `firewall-remove CIDR` | an extra address or network in the firewall rule (never everyone) |
 | `tls-new [HOST]` | a new certificate, also for HOST if given, then a restart |
 | `update` | downloads `SecretSpace-Server-Installer.exe` of the newest release from GitHub, checks it against the SHA-256 in that release's `SHA256SUMS.txt`, and runs it silently |
@@ -687,9 +705,9 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 
 | Route | Method | Who | Purpose |
 | --- | --- | --- | --- |
-| `/v2/prelogin/<user>` | GET | anyone | the Argon2id salt and cost a device needs to turn the master password into keys. A name with no account gets a made-up, stable answer, so this says nothing about which names exist |
+| `/v2/prelogin/<user>` | GET | anyone | the Argon2id salt and cost a device needs to turn the master password into keys. A name with no account gets a made-up, stable answer of the same shape, with a spelling of its own, as an account has. **429** when the address asked too often (5.1.10) |
 | `/v2/accounts` | POST | the sign-up code: the server's **token** until an admin sets one | make an account (and its personal vault) |
-| `/v2/login` | POST | anyone | Login Key → a session, valid 12 hours. After 10 wrong tries in 15 minutes the name is paused for a minute |
+| `/v2/login` | POST | anyone | Login Key → a session, valid 12 hours. After 10 wrong tries in 15 minutes the name is paused for a minute, whether or not it has an account; an address with too many failed tries waits as well (5.1.10). Both are **429** |
 | `/v2/logout` | POST | session | end this session |
 | `/v2/me` | GET | session | the account: public key, signing key, post-quantum keys (`mlkem_public`, `mldsa_public`, `pq_sig`, `pq_sig_mldsa`; `""` until set), `can_recover` (whether a recovery proof is stored), keyset, recovery copy, its vaults (each with its role, key generation and member count) |
 | `/v2/me/keyset` | PUT | session | a new master password: new keyset and Login Key; every other session of the account ends |
@@ -701,8 +719,8 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/me/signing-key` | PUT | session | set the public key the account signs its changes with: `{signing_key}`, 32 bytes in base64. Once only: the same key again is **200**, another one **409**, a wrong length **400** |
 | `/v2/me/pq-keys` | PUT | session | set the account's post-quantum keys: `{mlkem_public, mldsa_public, pq_sig, pq_sig_mldsa}`, 1184, 1952, 64 and 3309 bytes in base64. Once only: the same four again are **200**, any other **409**, a wrong length or a missing field **400** (see *Post-quantum keys* below) |
 | `/v2/accounts/<user>/public-key` | GET | session | another account's public key and signing key, and its name as the server spells it (the lookup ignores letter case). **404** for an unknown name. From 2.6.0 (Linux) / 2.5.0 (Windows) also its post-quantum keys (`""` until set) |
-| `/v2/recovery/<user>` | GET | anyone | the account's recovery copy: `{username, recovery}`, with the name as the server spells it (the lookup ignores letter case). A name with no account, or a disabled one, gets a made-up, stable copy of the same shape. **400** for an invalid name |
-| `/v2/recovery` | POST | anyone | recover the account: `{username, recovery_proof, login_key, keyset, recovery}`. **200** with the right proof; **401** for a wrong proof, an unknown name or a disabled account (the same message); **409** when the account has no proof stored yet; **400** for a bad input (a proof or Login Key that is not 32 bytes, a keyset that is a recovery copy or the other way round); **429** when the name is paused |
+| `/v2/recovery/<user>` | GET | anyone | the account's recovery copy: `{username, recovery}`, with the name as the server spells it (the lookup ignores letter case). A name with no account, or a disabled one, gets a made-up, stable copy of the same shape. **400** for an invalid name, **429** as for the pre-login |
+| `/v2/recovery` | POST | anyone | recover the account: `{username, recovery_proof, login_key, keyset, recovery}`. **200** with the right proof; **401** for a wrong proof, an unknown name, a disabled account or one with no proof stored yet (the same message for all; the last was a **409** up to 5.1.9); **400** for a bad input (a proof or Login Key that is not 32 bytes, a keyset that is a recovery copy or the other way round); **429** when the name is paused or the address has too many failed tries |
 | `/v2/me/recovery-proof` | PUT | session | store the recovery proof (hashed): `{recovery_proof}`, 32 bytes in base64. Once only: the same proof again is **200**, another one **409**, a wrong length or bad base64 **400** |
 | `/v2/me/recovery` | PUT | session | a new 12-word phrase: `{recovery}`, the keyset sealed under it. **400** if it is not a recovery copy (kdf byte 0); the old phrase then opens nothing |
 | `/v2/vaults/<id>/members` | GET | session, member | who is in the vault: `key_generation` and a list of `{username, role, added_by, added_at}`, sorted by name |
@@ -776,7 +794,8 @@ The server keeps a log, one JSON line per event, only ever appended:
   read it on the server.
 
 Each line has the time, the event, the account that did it and the address
-it came from. The log holds **no vault content, no keys and no names**: the
+it came from (in full, shortened or empty: see
+[What the server logs](#what-the-server-logs)). The log holds **no vault content, no keys and no names**: the
 server cannot read those, so it cannot write them down. It does not record
 who viewed or copied an entry either; that happens on the device and the
 server never learns of it. A log file that reaches 2 MB is renamed to
@@ -819,7 +838,8 @@ phrase** when the master password is forgotten. It goes with the Windows
   account's keyset sealed under the phrase. It opens only with the phrase, so
   handing it to anyone is safe. For a name with no account the server returns
   a made-up copy (the same on every ask, the same shape and size), so the
-  call cannot be used to find out which names exist.
+  call does not say which names exist. What still can is under
+  [Limits on trying](#limits-on-trying).
 - The device opens the copy with the phrase and proves it by sending a
   **recovery proof**, a value derived from the account's own keys. The server
   keeps only a salted hash of it, as it does for the Login Key. A new phrase
@@ -827,7 +847,8 @@ phrase** when the master password is forgotten. It goes with the Windows
 - An account made by 2.0.0-alpha.4 sends the proof at sign-up. An older
   account sends it once, from a session, at its next sync
   (`PUT /v2/me/recovery-proof`); it cannot be replaced afterwards. Until then
-  `can_recover` in `/v2/me` is false and a recovery answers **409**.
+  `can_recover` in `/v2/me` is false and a recovery answers **401**, as for a
+  wrong proof (**409** up to 5.1.9, which told anyone that the account exists).
 - With the right proof, `POST /v2/recovery` stores the same keys under the new
   password (a new keyset and Login Key) and under a new phrase (a new
   recovery copy), and **ends every session of the account**. The old Login Key
@@ -881,12 +902,82 @@ than the vault itself. The admin web page's **Backups** makes a copy of the
 store on demand, in `C:\ProgramData\SecretSpace Server\backups` on the same
 disk: copy those elsewhere too.
 
+## Limits on trying
+
+Without a login, someone who reaches the port can ask for the start of a login
+(`GET /v2/prelogin/...`), ask for a recovery copy, and try to log in, recover
+an account or sign up. Two counts slow them down:
+
+- **Per name:** 10 wrong logins or recoveries in 15 minutes pause that name
+  for a minute, also a name with no account.
+- **Per address (5.1.10):** 300 failed logins, recoveries and sign-ups, then
+  20 more a minute; and 120 questions about a name (the two `GET` calls), then
+  12 more a minute. An IPv6 address counts by its /64 network. Past that the
+  answer is **429** "Too many attempts from this address. Wait a minute, then
+  try again." and `logins.log` gets one `address_paused` line.
+
+Logins that work, syncing and everything else with a session are never
+counted, so a household or an office behind one address does not run into it.
+The counts are in memory, for at most 10,000 names and 10,000 addresses, and a
+restart clears them. `127.0.0.1` has no limit of its own: behind a reverse
+proxy on this machine everyone comes from it, and the limit is the proxy's job.
+The admin page has its own, stricter count (5 failed logins).
+
+**What still says something about a name.** An account answers with its name as
+it was made, because the apps need it. A made-up answer is in small letters or
+starts with a capital, so an unusual spelling (`McDonald`) gives itself away.
+So does an answer that changes over time, when an account is made or its
+password is changed. A very old account that never had a new recovery phrase
+since SecretSpace 3 has a copy in the old format. And whoever has the sign-up
+code is told that a name is taken.
+
+## What the server logs
+
+Never a password, a key, a token, a vault's content or an entry's name. It
+does write who connected, when and from where:
+
+| Where | What | How long |
+|---|---|---|
+| `store\_v2\logins.log` | logins, failed logins, accounts, recoveries, every change on the admin page: time, event, name, address | until the file reaches 2 MB twice, or the days you set |
+| `store\_v2\vaults\<id>\audit.log` | per vault: uploads, members, key changes: time, event, name, address | the same |
+| `logs\server.log` | every request: address, method, path (with user names), status; the page's requests; errors | a file over 5 MB is renamed to `server.log.1` when the server starts, replacing the earlier one |
+| the admin page, *Log* | the last 50 requests, in memory | until a restart |
+
+Two settings (5.1.10), on the admin page under **Log → What the logs keep**, or
+with the setup:
+
+```
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" log                                (show it)
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" log --addresses short --days 90    (change it, and restart)
+```
+
+or **What the logs keep** in the setup's menu. The settings are
+`SECRETSPACE_LOG_ADDRESSES` and `SECRETSPACE_LOG_DAYS` in `sync.env`, and the
+setup puts them in the server's task.
+
+- **Addresses:** `full` (the default), `short` (IPv4 with a zero at the end,
+  `192.168.1.0`; IPv6 only its /48 network) or `off`. It holds for every place
+  in the table. The limits on trying and the admin page's logins still use the
+  real address, in memory only.
+- **Days:** audit log lines older than this are removed when the server starts
+  and then once a day, from `audit.log`, `logins.log`, their `.1` files and the
+  logs of deleted vaults. 0, the default, removes nothing. The most is 3650.
+
+Changing either restarts the server. **Older lines are not rewritten:** an
+address already in a log stays until its line goes. Backups of the store keep
+the logs as they were when the backup was made. A value the server cannot read
+is reported in its log, and the safer one is used: no addresses, no removal.
+
+**`server.log` has no days.** The days above are for the audit logs only. To
+empty `server.log`, stop **SecretSpace Sync Server** in Task Scheduler, delete
+the file and start the task again. A reverse proxy and the firewall have logs
+of their own as well.
+
 ## What it does not do
 
-Only basic rate limiting (10 wrong logins in 15 minutes pause that name for
-a minute; the admin page waits after 5), and no access logging beyond the
-basics. No push
-notification: the client syncs when you press the button.
+Only basic rate limiting ([Limits on trying](#limits-on-trying); the admin page
+waits after 5), and no access logging beyond [the basics](#what-the-server-logs).
+No push notification: the client syncs when you press the button.
 
 ## Building it yourself
 
@@ -985,7 +1076,7 @@ of the version shown **or newer**, for Windows or Linux alike.
 | 4.3 | – | 2.1.0 | no Linux release |
 | 4.0 – 4.2 | 2.0 – 2.2 | 2.1.0 | the current account format |
 | 3.x | 1.x | 2.0.0 | the format before it; newer servers keep serving it |
-| 2.x | 0.x | any | one vault file per user; finished |
+| 2.x | 0.x | up to 5.1.8 | one vault file per user; finished. Server 5.1.9 and newer no longer syncs it |
 
 Before 5.0 the Android app had its own numbers too. It uses the same
 accounts as the Windows and Linux apps, side by side with them:

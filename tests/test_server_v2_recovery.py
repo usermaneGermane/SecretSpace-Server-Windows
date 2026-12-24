@@ -317,7 +317,7 @@ def test_the_recovery_copy_of_an_unknown_name_is_made_up_but_the_same_shape(serv
     status, _, body = get_copy(server, "mallory")
     assert status == 200
     assert set(body) == {"username", "recovery"}
-    assert body["username"] == "mallory"
+    assert body["username"] in ("mallory", "Mallory")    # test_server_names.py
     raw = unb64(body["recovery"])
     assert raw[:4] == b"SSK4" and raw[4] == 2 and raw[5] == 0
 
@@ -497,10 +497,13 @@ def test_an_unknown_name_gets_the_same_401_as_a_wrong_proof(server, proved):
     assert not os.path.exists(account_file(server, "ghost"))
 
 
-def test_an_account_without_a_proof_is_409_and_says_to_sync_once(server, alice):
+def test_an_account_without_a_proof_is_401_and_says_to_sync_once(server, alice):
+    """What to do is said to everyone: up to 5.1.9 it was a 409 of its own,
+    and told anyone that the account exists."""
     before = read_bytes(account_file(server))
     status, _, body = recover(server, recover_body(alice, new_proof()))
-    assert status == 409 and "sync it once" in body["error"]
+    assert status == 401 and "must first sync once" in body["error"]
+    assert body == recover(server, recover_body(Account("ghost"), new_proof()))[2]
     assert read_bytes(account_file(server)) == before
 
 
@@ -513,7 +516,7 @@ def test_a_disabled_account_cannot_be_recovered(server, proved):
     assert read_bytes(account_file(server)) == before
 
 
-def test_a_disabled_account_without_a_proof_is_401_not_409(server, alice):
+def test_a_disabled_account_without_a_proof_is_401_too(server, alice):
     data = record(server)
     data["disabled"] = True
     write_record(server, data)
@@ -571,9 +574,11 @@ def test_a_wrong_proof_is_logged_with_its_status(server, proved):
     assert lines[0]["by"] == "alice" and lines[0]["status"] == 401
 
 
-def test_an_account_without_a_proof_is_logged_as_409(server, alice):
+def test_an_account_without_a_proof_is_logged_as_401(server, alice):
+    """As any other: up to 5.1.9 the answer was 409, which told anyone that
+    the account exists."""
     recover(server, recover_body(alice, new_proof()))
-    assert [x["status"] for x in log_lines(server, "recovery_failed")] == [409]
+    assert [x["status"] for x in log_lines(server, "recovery_failed")] == [401]
 
 
 def test_a_bad_request_is_logged_as_400(server, proved):
@@ -660,10 +665,11 @@ def test_a_name_with_no_account_can_also_be_paused(server, small_lockout):
 
 
 def test_an_all_zero_proof_does_not_open_an_account_without_a_proof(server, alice):
-    """The server compares unknown accounts against a hash of 32 zero bytes
-    (to take the same time); that must never let a zero proof in."""
+    """The server compares unknown accounts against a made-up hash (to take
+    the same time; up to 5.1.9 the hash of 32 zero bytes); that must never
+    let a zero proof in."""
     before = read_bytes(account_file(server))
-    assert recover(server, recover_body(alice, bytes(32)))[0] == 409
+    assert recover(server, recover_body(alice, bytes(32)))[0] == 401
     assert read_bytes(account_file(server)) == before
     assert login(server, alice)[0] == 200
 

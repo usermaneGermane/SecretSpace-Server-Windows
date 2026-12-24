@@ -224,9 +224,18 @@ def test_a_missing_product_counts_as_failure(project):
 
 @pytest.mark.parametrize("text, numbers", [
     ("1.2.0", "1.2.0.0"), ("2.0.0-alpha.1", "2.0.0.1"), ("2.0.0", "2.0.0.0"),
-    ("2.0.0-rc.3", "2.0.0.3")])
+    ("2.0.0-rc.3", "2.0.0.3"), ("5.1.10", "5.1.10.0")])
 def test_file_version(text, numbers):
     assert build.file_version(text) == numbers
+
+
+def test_the_programs_own_file_version_goes_up_past_9():
+    """What Windows and the installer compare: numbers, not the text."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))), "server"))
+    import version
+    assert version.file_version("5.1.10") == (5, 1, 10, 0)
+    assert version.file_version("5.1.10") > version.file_version("5.1.9")
 
 
 def test_file_version_refuses_junk():
