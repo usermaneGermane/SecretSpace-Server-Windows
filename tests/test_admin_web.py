@@ -748,7 +748,22 @@ def test_a_post_must_be_a_form(admin):
 
 # --- the network gate ---------------------------------------------------------------
 
-def test_outside_admin_networks_everything_is_403(admin):
+def test_outside_admin_networks_the_connection_is_closed_unanswered(admin, capsys):
+    """Before TLS and before a thread is spent on it (5.4.0; up to 5.3 it got
+    a handshake and a 403)."""
+    browser = admin.browser()
+    admin.state.networks = secretspace_server.parse_admin_networks("10.0.0.0/8")
+    for path in ("/admin/login", "/admin/status"):
+        with pytest.raises((ConnectionError, http.client.HTTPException)):
+            browser.get(path)
+    assert capsys.readouterr().err.count("not on the admin page's networks") == 1
+    admin.state.networks = secretspace_server.parse_admin_networks("127.0.0.1/32")
+    assert browser.get("/admin/status")[0] == 200
+
+
+def test_outside_admin_networks_every_request_is_403_as_well(admin):
+    """The second lock: a connection from before the setting changed."""
+    admin.httpd.serves = None
     browser = admin.browser()
     admin.state.networks = secretspace_server.parse_admin_networks("10.0.0.0/8")
     for path in ("/admin/login", "/admin/style.css", "/admin/status", "/"):

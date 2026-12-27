@@ -2,6 +2,22 @@
 
 Every released version of SecretSpace-Server-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## 5.4.0 - not released yet
+
+### New in 5.4.0: findings of a security review
+
+- **A stranger can no longer keep you out of your account.** Wrong passwords are counted per name and address, with a slower limit for one name from all addresses together. Up to 5.3 ten wrong tries by anyone paused the name for everyone.
+- **Rights are checked again when a change is made.** Someone could open a request while they were an owner, wait to be removed, and then finish it: come back as an owner, put an old copy over the vault, or set the account's password after its session had ended. A change made for an earlier key of the vault is refused as well (**409**; the app syncs again).
+- **Idle and slow connections are ended, and their number is limited**, in total and per address, on the sync port and on the admin page. The admin page's networks are checked before HTTPS: a connection from outside is closed, where it got a 403 page.
+- **Admin logins:** a try counts before the password is checked, so many at the same time get no more guesses than one after another. Few password checks run at once, so they cannot fill the memory.
+- **The login history survives a flood.** Failed tries and pauses go to a log of their own, `attempts.log`; a pause is one line.
+- **Names and log lines:** a name cannot end in a line break; control characters in a request are written as `\x..` in the log.
+- **`C:\ProgramData\SecretSpace Server` belongs to the administrators.** Every user of the PC could add files to it: a login nobody made, a web admin nobody added. The setup now gives the folder and all in it an owner and rights of their own, at every install and upgrade, and does not use what another user put there. **Other users can no longer read it either**, the server log included. What was found is in `logs\setup.log`. An update from the admin page is downloaded into a new, protected folder each time.
+
+For developers: `recovery_sig` is a new optional field beside `recovery` (sign-up, `PUT /v2/me/recovery`, `POST /v2/recovery`), returned by `/v2/me`. The calls without a login answer **413** above 64 KB.
+
+*Works with:* Every 5.x app (Windows, Linux, Android, iPhone), as before. Nothing to do on the devices.
+
 ## [5.1.10](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.1.10) - 2026-12-24
 
 ### New in 5.1.10: what the logs keep, and who can ask

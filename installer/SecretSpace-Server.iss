@@ -21,6 +21,12 @@
 ;     %ProgramData%\SecretSpace Server\admin-requests (writable by SYSTEM,
 ;     administrators and the server only) and does the few allowed actions
 ;     that need administrator rights
+; That folder is the administrators' (5.4.0): the setup step gives it rights
+; of its own at every install and upgrade - other users of the PC can
+; neither read it nor add to it - and does not use one that another user made
+; before the first install. It knows an upgrade by --installed, which this
+; installer passes when Windows lists the server as installed (only an
+; administrator can write that list; anyone could have made a sync.env).
 ; An upgrade keeps the saved network and port without asking. Uninstalling
 ; removes the task and the firewall rule and KEEPS %ProgramData%\SecretSpace
 ; Server, because that is where the vaults are.
@@ -95,7 +101,7 @@ Name: "{autoprograms}\SecretSpace Server\Set an admin web page password"; Filena
 
 [Run]
 ; Upgrade: same network and port, task re-pointed at this copy, restarted.
-Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "setup --keep"; StatusMsg: "Restarting the server..."; Flags: runhidden waituntilterminated; Check: IsUpgrade
+Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "setup --keep{code:InstalledFlag}"; StatusMsg: "Restarting the server..."; Flags: runhidden waituntilterminated; Check: IsUpgrade
 ; First install, silent: the /HOST= and /PORT= given, else every network on 8787.
 Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "setup --host {param:HOST|0.0.0.0} --port {param:PORT|8787}"; StatusMsg: "Setting up the server..."; Flags: runhidden waituntilterminated; Check: FirstSilentInstall
 ; First install: the questions, in a console window.
@@ -108,6 +114,7 @@ Filename: "{app}\SecretSpace-Server-Setup.exe"; Parameters: "remove"; Flags: run
 [Code]
 var
   WasInstalled: Boolean;
+  WasListed: Boolean;
 
 function ConfigFile: String;
 begin
@@ -121,12 +128,34 @@ begin
   Result := ExpandConstant('{commonappdata}\PassMan Server\sync.env');
 end;
 
+{ Whether Windows lists the server as installed. }
+function IsListed: Boolean;
+var
+  Key: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
+         '{6C1E2B7A-5F3D-4C8E-9A41-2D7B0E93F615}_is1';
+  Result := RegKeyExists(HKLM64, Key) or RegKeyExists(HKLM32, Key);
+end;
+
 { Decided before anything runs: the first-install setup creates sync.env,
   which must not turn the entries after it into upgrade ones. }
 function InitializeSetup: Boolean;
 begin
   WasInstalled := FileExists(ConfigFile) or FileExists(OldConfigFile);
+  WasListed := IsListed;
   Result := True;
+end;
+
+{ Without it (settings, but no installed server: uninstalled earlier, or
+  made by someone else) the setup step uses the folder only if the
+  administrators own it. }
+function InstalledFlag(Param: String): String;
+begin
+  if WasListed then
+    Result := ' --installed'
+  else
+    Result := '';
 end;
 
 function IsUpgrade: Boolean;

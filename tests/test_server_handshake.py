@@ -98,7 +98,7 @@ def test_without_a_version_file_it_says_nothing(monkeypatch, tmp_path):
 def test_a_refused_request_does_nothing_else(server, monkeypatch, method, path):
     """Not even store the upload it just refused."""
     did = []
-    for name in ("_v2", "_send_blob", "_store_blob"):
+    for name in ("_v2", "_send_blob", "_upload"):
         monkeypatch.setattr(secretspace_server.Handler, name,
                             lambda self, *a, _n=name: did.append(_n))
     server(method, path, "windows/4.99.99",

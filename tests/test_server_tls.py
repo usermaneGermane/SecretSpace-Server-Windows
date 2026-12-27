@@ -106,6 +106,44 @@ def test_plain_http_to_the_https_port_gets_nothing_and_the_server_carries_on(
     assert health(https_server.port, pinned(https_server.cert))["ok"] is True
 
 
+def ended_within(sock, seconds):
+    sock.settimeout(seconds)
+    try:
+        while sock.recv(4096):
+            pass
+    except ConnectionError:
+        pass
+    except TimeoutError:
+        return False
+    return True
+
+
+def test_a_handshake_in_drips_is_ended(https_server, monkeypatch):
+    """The time counts for all of it, not for each byte."""
+    monkeypatch.setattr(secretspace_server, "TLS_HANDSHAKE_SECONDS", 0.6)
+    with socket.create_connection(("127.0.0.1", https_server.port)) as sock:
+        started = time.monotonic()
+        with pytest.raises(OSError):
+            sock.sendall(b"\x16\x03\x01\x02\x00")
+            while time.monotonic() - started < 6:
+                sock.sendall(b"\x01")
+                time.sleep(0.05)
+        assert time.monotonic() - started < 5
+
+
+def test_silence_after_the_handshake_is_ended(https_server, monkeypatch):
+    """Up to 5.3 a connection that said nothing more was kept for ever."""
+    monkeypatch.setattr(secretspace_server.Handler, "idle_seconds", 0.5,
+                        raising=False)
+    monkeypatch.setattr(secretspace_server, "HEADER_SECONDS", 0.5, raising=False)
+    for said in (b"", b"GET /health HT"):
+        with pinned(https_server.cert).wrap_socket(
+                socket.create_connection(("127.0.0.1", https_server.port)),
+                server_hostname="localhost") as sock:
+            sock.sendall(said)
+            assert ended_within(sock, 6)
+
+
 def test_a_client_that_never_finishes_the_handshake_blocks_nobody(https_server):
     """The handshake runs in the connection's own thread: a silent client
     must not hold up the next one."""

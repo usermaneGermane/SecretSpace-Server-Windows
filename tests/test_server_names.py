@@ -320,7 +320,9 @@ def test_names_do_not_fill_the_memory(server, monkeypatch):
     monkeypatch.setattr(secretspace_server, "MAX_NAMES_COUNTED", 5)
     accounts = secretspace_server.accounts_of(server.httpd)
     for n in range(12):
-        assert not accounts._paused(f"user{n}")
-        accounts._failed(f"user{n}")
-    assert list(accounts._failures) == [f"user{n}" for n in range(7, 12)]
-    assert not accounts._paused("someone") and "someone" not in accounts._failures
+        accounts._count_try(f"user{n}", "192.0.2.1")
+    assert list(accounts._failures) == [(f"user{n}", "192.0.2.1")
+                                        for n in range(7, 12)]
+    for n in range(12):
+        accounts._try_worked(f"user{n}", "192.0.2.1")
+    assert not accounts._failures and len(accounts._known) == 5
