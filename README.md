@@ -80,7 +80,7 @@ have their own repositories:
 - **Rights are checked when a change is made**, not only when its request
   arrives. A removed owner could hold a request open and finish it after the
   removal.
-- **Idle connections are ended, and there is a limit on them.** Up to 5.3
+- **Idle connections are ended, and there is a limit on them.** Before 5.4.0
   anyone who reached the port could use them all up.
 - **Failed tries have a log of their own** (`attempts.log`) and cannot push the
   logins out of `logins.log`.
@@ -950,7 +950,7 @@ an account or sign up. Three counts slow them down:
 
 - **Per name and address (5.4.0):** 10 wrong logins or recoveries of one name
   from one address in 15 minutes make that address wait a minute before it
-  can try that name again, also a name with no account. Up to 5.3 the name
+  can try that name again, also a name with no account. Before that the name
   itself was paused, so a stranger could keep its owner out.
 - **Per name (5.4.0):** 100 wrong tries of one name from all addresses
   together, then 6 more a minute. Past that only the addresses the account has
