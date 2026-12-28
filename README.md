@@ -72,7 +72,7 @@ have their own repositories:
 | **SecretSpace-Server-Windows** (this one) | the server for Windows |
 | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | the same server for Linux, run by systemd |
 
-## New in 5.4.0: findings of a security review
+## New in 5.4.0: a security release
 
 - **A stranger can no longer keep you out of your account** with wrong
   passwords: they are counted per name *and* address. See
@@ -353,7 +353,7 @@ its own port, so no device changes), with the same certificate as the sync
 port. The setup opens 443 in Windows Firewall for the local subnet only, and
 the page itself answers only **this PC and the private ranges** (10/8,
 172.16/12, 192.168/16, fc00::/7, fe80::/10). A connection from anywhere else is
-closed at once, before HTTPS (5.4.0; a 403 page up to 5.3).
+closed at once, before HTTPS (5.4.0; a 403 page before).
 
 ```
 "C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" admin port 443                  (or another; 0 turns the page off)

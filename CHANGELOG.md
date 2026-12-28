@@ -2,11 +2,11 @@
 
 Every released version of SecretSpace-Server-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
-## 5.4.0 - not released yet
+## [5.4.0](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.4.0) - 2026-12-28
 
-### New in 5.4.0: findings of a security review
+### New in 5.4.0: a security release
 
-- **A stranger can no longer keep you out of your account.** Wrong passwords are counted per name and address, with a slower limit for one name from all addresses together. Up to 5.3 ten wrong tries by anyone paused the name for everyone.
+- **A stranger can no longer keep you out of your account.** Wrong passwords are counted per name and address, with a slower limit for one name from all addresses together. Until now ten wrong tries by anyone paused the name for everyone.
 - **Rights are checked again when a change is made.** Someone could open a request while they were an owner, wait to be removed, and then finish it: come back as an owner, put an old copy over the vault, or set the account's password after its session had ended. A change made for an earlier key of the vault is refused as well (**409**; the app syncs again).
 - **Idle and slow connections are ended, and their number is limited**, in total and per address, on the sync port and on the admin page. The admin page's networks are checked before HTTPS: a connection from outside is closed, where it got a 403 page.
 - **Admin logins:** a try counts before the password is checked, so many at the same time get no more guesses than one after another. Few password checks run at once, so they cannot fill the memory.
