@@ -908,7 +908,7 @@ def test_status(admin, alice):
     assert facts["Version"].startswith(secretspace_server.SERVER_VERSION)
     assert "not checked for updates" in facts["Version"]
     assert f"Sync {admin.server.port} · this page {admin.port}" == facts["Ports"]
-    assert facts["Apps it serves"] == "Windows, Linux, Android and iPhone from 5.0"
+    assert facts["Apps it serves"] == "Windows, Linux, Android and iPhone from 6.0"
     assert " · Python " in facts["Platform"]
     assert re.match(r"[\d.]+ (KB|MB|GB) in ", facts["Store"])
     assert "192.168.0.0/16" in facts["Admin networks"]
@@ -1096,7 +1096,7 @@ def test_times_in_words():
 
 def test_apps_and_platform_in_words():
     served = secretspace_server.apps_served
-    assert served() == "Windows, Linux, Android and iPhone from 5.0"
+    assert served() == "Windows, Linux, Android and iPhone from 6.0"
     assert served({"windows": "5.1.2", "linux": "5.0.0", "android": "5.1.2",
                    "ios": "5.0.0"}) == \
         "Windows and Android from 5.1.2; Linux and iPhone from 5.0"

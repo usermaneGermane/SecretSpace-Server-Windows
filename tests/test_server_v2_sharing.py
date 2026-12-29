@@ -16,11 +16,13 @@ import pytest
 
 # First: it puts server/ on the path, and brings the running-server fixture.
 from test_server_http import TOKEN, server  # noqa: F401  (fixture)
-from test_server_v2 import (Account, alice, b64, keyset_blob,  # noqa: F401
+from test_server_v2 import (Account, alice, b64, edit_account,  # noqa: F401
+                            keyset_blob,
                             login, put_vault, session_for, signup, vault_blob,
                             key_sig, key_sig_pq)
 from test_server_v2_vaults import (bob, create, create_body, made, me,  # noqa: F401
                                    new_id, sealed_name, vault_dir, wrapped_key)
+from signed_login import key_from, keyset_body, public_of
 import secretspace_server                                           # noqa: E402
 
 
@@ -171,19 +173,27 @@ def test_health_lists_sharing(server):
     assert "sharing" in body["features"]
 
 
+def before_signing(server, account) -> str:
+    """A session of an account that never sent its signing key. (6.0 opens
+    none: this is the rule that it is set once, on its own.)"""
+    session = session_for(server, account)
+    edit_account(server, account.username, signing_key=None)
+    return session
+
+
 def test_me_has_an_empty_signing_key_until_one_is_set(server, alice):
-    assert me(server, session_for(server, alice))["signing_key"] == ""
+    assert me(server, before_signing(server, alice))["signing_key"] == ""
 
 
-def test_signup_may_carry_a_signing_key(server):
-    key = os.urandom(32)
+def test_signup_carries_a_signing_key(server):
     account = Account("dora")
-    assert signup(server, account, signing_key=b64(key))[0] == 201
-    assert me(server, session_for(server, account))["signing_key"] == b64(key)
+    assert signup(server, account)[0] == 201
+    assert me(server, session_for(server, account))["signing_key"] == \
+        public_of(account.signing)
 
 
 @pytest.mark.parametrize("key", [b64(os.urandom(31)), b64(os.urandom(33)),
-                                 "not base64 !!"])
+                                 "not base64 !!", None])
 def test_signup_refuses_a_bad_signing_key_and_makes_no_account(server, key):
     account = Account("dora")
     assert signup(server, account, signing_key=key)[0] == 400
@@ -191,7 +201,7 @@ def test_signup_refuses_a_bad_signing_key_and_makes_no_account(server, key):
 
 
 def test_a_signing_key_can_be_set_later(server, alice):
-    session = session_for(server, alice)
+    session = before_signing(server, alice)
     key = b64(os.urandom(32))
     status, _, _ = server.request("PUT", "/v2/me/signing-key",
                                   {"signing_key": key}, token=session)
@@ -200,7 +210,7 @@ def test_a_signing_key_can_be_set_later(server, alice):
 
 
 def test_setting_the_same_signing_key_again_is_fine(server, alice):
-    session = session_for(server, alice)
+    session = before_signing(server, alice)
     key = b64(os.urandom(32))
     for _ in range(2):
         status, _, _ = server.request("PUT", "/v2/me/signing-key",
@@ -209,7 +219,7 @@ def test_setting_the_same_signing_key_again_is_fine(server, alice):
 
 
 def test_a_different_signing_key_is_refused_and_the_first_stays(server, alice):
-    session = session_for(server, alice)
+    session = before_signing(server, alice)
     first = b64(os.urandom(32))
     server.request("PUT", "/v2/me/signing-key", {"signing_key": first},
                    token=session)
@@ -223,7 +233,7 @@ def test_a_different_signing_key_is_refused_and_the_first_stays(server, alice):
 @pytest.mark.parametrize("key", [b64(os.urandom(16)), b64(os.urandom(64)),
                                  "not base64 !!", None])
 def test_a_signing_key_of_the_wrong_shape_is_refused(server, alice, key):
-    session = session_for(server, alice)
+    session = before_signing(server, alice)
     status, _, _ = server.request("PUT", "/v2/me/signing-key",
                                   {"signing_key": key}, token=session)
     assert status == 400
@@ -243,16 +253,16 @@ def test_public_key_lookup_gives_both_keys_and_the_servers_spelling(server, alic
                                      token=session)
     assert status == 200
     assert body == {"username": "Carol", "public_key": b64(carol.public_key),
-                    "signing_key": "", **carol.pq}
+                    "signing_key": public_of(carol.signing), **carol.pq}
 
 
 def test_public_key_lookup_carries_the_signing_key_when_there_is_one(server, alice):
-    key = os.urandom(32)
     dora = Account("dora")
-    signup(server, dora, signing_key=b64(key))
+    dora.signing = key_from(os.urandom(32))
+    signup(server, dora)
     _, _, body = server.request("GET", "/v2/accounts/dora/public-key",
                                 token=session_for(server, alice))
-    assert body["signing_key"] == b64(key)
+    assert body["signing_key"] == public_of(dora.signing)
 
 
 @pytest.mark.parametrize("name", ["nobody", "bad%2Fname", "..", "con"])
@@ -1041,8 +1051,8 @@ def test_a_failed_login_for_an_invalid_name_is_recorded_as_a_question_mark(serve
 def test_a_password_change_is_recorded(server, alice):
     session = session_for(server, alice)
     new_key = os.urandom(32)
-    status, _, _ = server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(new_key), "keyset": keyset_blob()}, token=session)
+    status, _, _ = server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, new_key, keyset_blob()), token=session)
     assert status == 200
     last = file_lines(logins_path(server))[-1]
     assert last["event"] == "password_changed" and last["by"] == "alice"
@@ -1059,8 +1069,8 @@ def test_the_logins_log_never_holds_a_key_or_a_session(server, alice):
     wrong = os.urandom(32)
     login(server, alice, login_key=wrong)
     new_key = os.urandom(32)
-    server.request("PUT", "/v2/me/keyset",
-                   {"login_key": b64(new_key), "keyset": keyset_blob()}, token=session)
+    assert server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, new_key, keyset_blob()), token=session)[0] == 200
     with open(logins_path(server), encoding="utf-8") as f:
         text = f.read()
     for secret in (alice.login_key, wrong, new_key):

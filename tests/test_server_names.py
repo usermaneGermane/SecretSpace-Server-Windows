@@ -18,6 +18,7 @@ from test_server_http import TOKEN, server  # noqa: F401  (fixture)
 from test_server_v2 import (Account, account_path, alice, b64,  # noqa: F401
                             login, session_for, signup)
 from test_server_v2_recovery import client_sized_recovery
+from signed_login import sign_recovery
 import secretspace_server                                           # noqa: E402
 
 OUTSIDE = "203.0.113.7"
@@ -27,13 +28,14 @@ def ask(server, path):
     return server.request("GET", path, token=None)
 
 
-def attempt(server, name, proof=None):
-    """A recovery of ``name`` with a proof that is not its own."""
-    other = Account(name)
-    return server.request("POST", "/v2/recovery", {
+def attempt(server, name, proof=None, account=None):
+    """A recovery of ``name`` with a proof that is not its own (signed by
+    ``account``, or by a key that is not its own either)."""
+    other = account or Account(name)
+    return server.request("POST", "/v2/recovery", sign_recovery(server, other, {
         "username": name, "recovery_proof": b64(proof or os.urandom(32)),
         "login_key": b64(other.login_key), "keyset": other.keyset,
-        "recovery": other.recovery}, token=None)
+        "recovery": other.recovery}), token=None)
 
 
 def disable(server, name):
@@ -238,7 +240,7 @@ def test_good_recoveries_and_sign_ups_do_not_count(server, from_address,
     for n in range(4):
         account, proof = Account(f"user{n}"), os.urandom(32)
         assert signup(server, account, recovery_proof=b64(proof))[0] == 201
-        assert attempt(server, account.username, proof=proof)[0] == 200
+        assert attempt(server, account.username, proof, account)[0] == 200
 
 
 def test_one_address_does_not_stop_another(server, alice, from_address,

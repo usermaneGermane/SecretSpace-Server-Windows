@@ -21,6 +21,7 @@ import pytest
 from test_server_http import TOKEN, server  # noqa: F401  (fixture)
 from test_server_v2 import (Account, alice, b64, keyset_blob,  # noqa: F401
                             login, session_for, signup)
+from signed_login import sign_recovery
 import secretspace_server                                           # noqa: E402
 
 
@@ -98,16 +99,23 @@ class Fresh:
         self.recovery = recovery_blob()
 
 
+class RecoverBody(dict):
+    """What recover() signs, by the signing key of ``account``."""
+
+
 def recover_body(account, proof, fresh=None, **changes):
     fresh = fresh or Fresh()
-    body = {"username": account.username, "recovery_proof": b64(proof),
+    body = RecoverBody({"username": account.username, "recovery_proof": b64(proof),
             "login_key": b64(fresh.login_key), "keyset": fresh.keyset,
-            "recovery": fresh.recovery}
+            "recovery": fresh.recovery})
     body.update(changes)
+    body.account = account
     return body
 
 
 def recover(server, body):
+    if isinstance(body, RecoverBody):
+        body = sign_recovery(server, body.account, body)
     return server.request("POST", "/v2/recovery", body, token=None)
 
 
@@ -149,7 +157,7 @@ def test_health_lists_vaults_sharing_and_recovery(server):
     _, _, body = server.request("GET", "/health", token=None)
     assert body["features"] == ["vaults", "sharing", "recovery", "signed-keys",
                                 "format-2", "admin", "pq1", "pq2",
-                                "pq-only", "admin-web"]
+                                "pq-only", "admin-web", "login-sig"]
 
 
 # --- sign-up with a proof ----------------------------------------------------
@@ -545,10 +553,23 @@ def test_a_disabled_account_without_a_proof_is_401_too(server, alice):
     {"username": ""},
     {"username": None},
     {"username": 5},
+    {"login_public": None},
+    {"login_public": b64(os.urandom(31))},
+    {"login_public": b64(bytes(32))},
+    {"nonce": None},
+    {"certificate": None},
+    {"certificate": "AB" * 32},
+    {"origin": None},
+    {"origin": "http://127.0.0.1"},
+    {"signature": None},
+    {"signature": b64(os.urandom(63))},
 ], ids=["no-proof", "short-proof", "long-proof", "bad-b64-proof", "no-key",
         "short-key", "long-key", "keyset-is-recovery", "junk-keyset",
         "no-keyset", "recovery-is-keyset", "junk-recovery", "no-recovery",
-        "bad-name", "empty-name", "null-name", "number-name"])
+        "bad-name", "empty-name", "null-name", "number-name",
+        "no-login-public", "short-login-public", "weak-login-public",
+        "no-nonce", "no-certificate", "bad-certificate", "no-origin",
+        "origin-without-port", "no-signature", "short-signature"])
 def test_bad_input_is_400_and_changes_nothing(server, proved, change):
     session = session_for(server, proved)
     before = read_bytes(account_file(server))

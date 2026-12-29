@@ -1,7 +1,8 @@
 """
 SecretSpace Server 5.0.0: post-quantum only (DESIGN-PQC.md §14).
 
-1. Apps older than 5.0.0 are refused (426) with the "update SecretSpace" path.
+1. Apps too old are refused (426) with the "update SecretSpace" path: older
+   than 5.0.0 then, than 6.0.0 since 6.0 (DESIGN-SEC-6.0.md).
 2. Only hybrid wrapped keys (1181 bytes, version 3) are written at create, add
    member and rotate; a classic one (93 bytes) is refused (400). Copies stored
    before 5.0 are still served until their vault gets a new key.
@@ -10,7 +11,7 @@ SecretSpace Server 5.0.0: post-quantum only (DESIGN-PQC.md §14).
 4. Sign-up carries the four post-quantum fields; PUT /v2/me/pq-keys stays for
    accounts from before 5.0.
 5. A vault is shared only with an account that has post-quantum keys (409).
-6. /health: version 5.0.0 and the feature "pq-only".
+6. /health: the version and the feature "pq-only".
 
 As in the other v2 tests, keys and signatures are random bytes of the right
 length: the server checks lengths only, the devices check the maths.
@@ -31,6 +32,7 @@ from test_server_v2_sharing import (carol, legacy_copies, members,  # noqa: F401
                                     my_vault, post_rotate, put_member,
                                     rotate_body, state, team, team_up)
 from test_server_v2_key_sigs import put_key_sig, unsigned  # noqa: F401
+from signed_login import login_body
 import secretspace_server                                           # noqa: E402
 
 ALL = ["alice", "bob", "Carol"]
@@ -45,43 +47,45 @@ def health(server):
 
 # --- 6. /health ----------------------------------------------------------------------
 
-def test_health_says_5_x_and_pq_only(server):
+def test_health_says_6_x_and_pq_only(server):
     body = health(server)
     assert body["version"] == secretspace_server.SERVER_VERSION
-    assert body["version"].startswith("5.")
+    assert body["version"].startswith("6.")
     assert "pq-only" in body["features"]
-    # the earlier features stay: a 5.0 app still checks for them
+    # the earlier features stay: an app still checks for them
     for feature in ("vaults", "sharing", "recovery", "signed-keys", "format-2",
-                    "admin", "pq1", "pq2"):
+                    "admin", "pq1", "pq2", "admin-web", "login-sig"):
         assert feature in body["features"]
 
 
-# --- 1. apps older than 5.0.0 ----------------------------------------------------------
+# --- 1. apps older than 6.0.0 ----------------------------------------------------------
 
-def test_health_tells_every_app_kind_it_needs_5_0_0(server):
+def test_health_tells_every_app_kind_it_needs_6_0_0(server):
     assert health(server)["min_client"] == {
-        "windows": "5.0.0", "linux": "5.0.0", "android": "5.0.0", "ios": "5.0.0"}
+        "windows": "6.0.0", "linux": "6.0.0", "android": "6.0.0", "ios": "6.0.0"}
 
 
 # The newest of each kind before 5.0 (production on 6 Dec 2026 and the
 # newest releases), and the oldest that ever sent its version.
 OLD_APPS = ["windows/4.14.1", "windows/4.7.0", "windows/4.99.99",
             "linux/2.15.0", "linux/2.6.0", "android/1.3.0", "android/1.0.0",
-            "ios/0.4.0", "ios/0.1.1"]
-NEW_APPS = ["windows/5.0.0", "linux/5.0.0", "android/5.0.0", "ios/5.0.0",
-            "windows/5.0.1", "linux/5.1.0", "android/6.0.0", "ios/5.0.0"]
+            "ios/0.4.0", "ios/0.1.1",
+            # ... and before 6.0: their login has no signature.
+            "windows/5.0.0", "windows/5.4.0", "linux/5.4.0", "android/5.4.0",
+            "ios/5.4.0", "ios/5.99.99"]
+NEW_APPS = ["windows/6.0.0", "linux/6.0.0", "android/6.0.0", "ios/6.0.0",
+            "windows/6.0.1", "linux/6.1.0", "android/7.0.0"]
 
 
 @pytest.mark.parametrize("app", OLD_APPS)
-def test_an_app_older_than_5_0_is_refused_and_told_to_update(server, alice, app):
+def test_an_app_older_than_6_0_is_refused_and_told_to_update(server, alice, app):
     status, _, body = server.request(
-        "POST", "/v2/login", {"username": "alice",
-                              "login_key": b64(alice.login_key)},
+        "POST", "/v2/login", login_body(server, "alice", alice.login_key),
         {CLIENT: app}, token=None)
     assert status == 426
     assert body["error"] == (
-        "This server needs SecretSpace 5.0.0 or newer on this device. Update "
-        "SecretSpace to 5.0.0 or newer, then sync again. Nothing was changed.")
+        "This server needs SecretSpace 6.0.0 or newer on this device. Update "
+        "SecretSpace to 6.0.0 or newer, then sync again. Nothing was changed.")
 
 
 @pytest.mark.parametrize("app", OLD_APPS)
@@ -94,10 +98,9 @@ def test_an_old_app_cannot_write_either(server, alice, app):
 
 
 @pytest.mark.parametrize("app", NEW_APPS)
-def test_a_5_0_app_is_served(server, alice, app):
+def test_a_6_0_app_is_served(server, alice, app):
     status, _, body = server.request(
-        "POST", "/v2/login", {"username": "alice",
-                              "login_key": b64(alice.login_key)},
+        "POST", "/v2/login", login_body(server, "alice", alice.login_key),
         {CLIENT: app}, token=None)
     assert status == 200, body
 

@@ -19,6 +19,7 @@ from test_server_v2 import (Account, alice, b64, login, put_vault,  # noqa: F401
 from test_admin_web import (ADMIN, OTHER, OTHER_PASSWORD,  # noqa: F401
                             PASSWORD, Browser, admin)
 from test_server_keepalive import closed_by_server, raw_exchange
+from signed_login import login_pair, sign_recovery, signed
 import secretspace_server                                           # noqa: E402
 import secretspace_setup                                            # noqa: E402
 
@@ -382,10 +383,10 @@ def test_nor_pause_a_recovery(server, source):
     source(STRANGER)
     [wrong(server) for _ in range(30)]
     source(MINE)
-    assert server.request("POST", "/v2/recovery", {
+    assert server.request("POST", "/v2/recovery", sign_recovery(server, alice, {
         "username": "alice", "recovery_proof": b64(proof),
         "login_key": b64(alice.login_key), "keyset": alice.keyset,
-        "recovery": alice.recovery}, token=None)[0] == 200
+        "recovery": alice.recovery}), token=None)[0] == 200
 
 
 @pytest.fixture
@@ -393,6 +394,17 @@ def cheap(monkeypatch):
     """scrypt that takes no time, for thousands of tries."""
     monkeypatch.setattr(secretspace_server, "login_key_matches",
                         lambda key, stored: key == b"right".ljust(32))
+
+
+def tried(alice, accounts, right=False):
+    """A login of alice as ``cheap`` takes it: a new number each time, the
+    right signature, and the Login Key that is right or wrong."""
+    return lambda: {
+        "username": "alice", "login_key": b64(
+            b"right".ljust(32) if right else bytes(32)),
+        **signed(None, login_pair(alice.login_key), "login", "alice",
+                 nonce=accounts.challenges.new(), certificate="-",
+                 origin="http://10.0.0.1:8787")}
 
 
 def test_many_addresses_together_get_only_what_one_name_allows(accounts, server,
@@ -403,13 +415,14 @@ def test_many_addresses_together_get_only_what_one_name_allows(accounts, server,
     monkeypatch.setattr(accounts, "names", secretspace_server.NameLimit(
         size, per_minute, clock=lambda: clock[0]))
 
+    bad = tried(alice, accounts)()
+
     def tries(first, n):
         """One wrong try from each of ``n`` addresses: how many were heard."""
         heard = 0
         for at in range(first, first + n):
             try:
-                accounts.login({"username": "alice", "login_key": b64(bytes(32))},
-                               f"10.{at >> 16}.{at >> 8 & 255}.{at & 255}")
+                accounts.login(bad, f"10.{at >> 16}.{at >> 8 & 255}.{at & 255}")
             except secretspace_server.V2Error as e:
                 heard += e.status == 401
         return heard
@@ -422,32 +435,32 @@ def test_many_addresses_together_get_only_what_one_name_allows(accounts, server,
 
 def test_an_address_the_account_logged_in_from_does_not_wait_for_that(
         accounts, server, alice, cheap):
-    good = {"username": "alice", "login_key": b64(b"right".ljust(32))}
-    bad = {"username": "alice", "login_key": b64(bytes(32))}
-    assert accounts.login(good, MINE)["session"]
+    good, bad = tried(alice, accounts, True), tried(alice, accounts)()
+    assert accounts.login(good(), MINE)["session"]
     for n in range(150):
         with pytest.raises(secretspace_server.V2Error):
             accounts.login(bad, f"10.0.1.{n}")
     with pytest.raises(secretspace_server.V2Error) as stop:
-        accounts.login(good, "10.0.2.1")        # a new address has to wait
+        accounts.login(good(), "10.0.2.1")        # a new address has to wait
     assert stop.value.status == 429
-    assert accounts.login(good, MINE)["session"]
+    assert accounts.login(good(), MINE)["session"]
     # Known or not, wrong tries of its own still pause it.
     for _ in range(10):
         with pytest.raises(secretspace_server.V2Error):
             accounts.login(bad, MINE)
     with pytest.raises(secretspace_server.V2Error) as stop:
-        accounts.login(good, MINE)
+        accounts.login(good(), MINE)
     assert stop.value.status == 429
 
 
 def test_a_name_without_an_account_waits_the_same(accounts, server, alice, cheap):
+    bad = tried(alice, accounts)()
+
     def seen(name):
         out = []
         for n in range(120):
             try:
-                accounts.login({"username": name, "login_key": b64(bytes(32))},
-                               f"10.0.1.{n}")
+                accounts.login({**bad, "username": name}, f"10.0.1.{n}")
             except secretspace_server.V2Error as e:
                 out.append((e.status, str(e)))
         return out
@@ -455,9 +468,9 @@ def test_a_name_without_an_account_waits_the_same(accounts, server, alice, cheap
 
 
 def test_good_logins_do_not_use_up_the_name(accounts, server, alice, cheap):
-    good = {"username": "alice", "login_key": b64(b"right".ljust(32))}
+    good = tried(alice, accounts, True)
     for n in range(150):
-        assert accounts.login(good, f"10.0.3.{n}")["session"]
+        assert accounts.login(good(), f"10.0.3.{n}")["session"]
     assert len(accounts._known["alice"]) == secretspace_server.KNOWN_ADDRESSES
     assert accounts._known["alice"][-1] == "10.0.3.149"
 

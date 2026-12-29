@@ -28,6 +28,7 @@ from test_server_v2_recovery import (Fresh, get_copy, proved,  # noqa: F401
 from test_server_v2_sharing import (bob, carol, members,  # noqa: F401
                                     post_rotate, put_member, rotate_body,
                                     team, team_up)
+from signed_login import keyset_body
 import secretspace_server
 
 
@@ -54,9 +55,8 @@ def convert(server, account, session=None) -> str:
     does. Returns a session that is still valid afterwards."""
     session = session or session_for(server, account)
     account.keyset = new_keyset(account.salt)
-    status, _, body = server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(account.login_key), "keyset": account.keyset},
-        token=session)
+    status, _, body = server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, account, account.login_key, account.keyset), token=session)
     assert status == 200, body
     return session
 
@@ -98,9 +98,8 @@ def test_prelogin_still_gives_the_salt_after_a_conversion(server, alice):
 
 def test_a_converted_account_does_not_go_back(server, alice):
     session = convert(server, alice)
-    status, _, body = server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(alice.login_key), "keyset": keyset_blob(alice.salt)},
-        token=session)
+    status, _, body = server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, alice.login_key, keyset_blob(alice.salt)), token=session)
     assert status == 409 and "Update SecretSpace" in body["error"]
     assert me(server, session)["format"] == 2
     assert me(server, session)["keyset"] == alice.keyset
@@ -117,9 +116,8 @@ def test_a_conversion_is_logged_as_one_not_as_a_password_change(server, alice):
 def test_a_later_password_change_is_logged_as_that(server, alice):
     session = convert(server, alice)
     alice.keyset = new_keyset()
-    assert server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(os.urandom(32)), "keyset": alice.keyset},
-        token=session)[0] == 200
+    assert server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, os.urandom(32), alice.keyset), token=session)[0] == 200
     path = os.path.join(server.store.root, "_v2", "logins.log")
     with open(path, encoding="utf-8") as f:
         assert "password_changed" in f.read()
@@ -128,9 +126,9 @@ def test_a_later_password_change_is_logged_as_that(server, alice):
 def test_a_keyset_that_is_neither_format_is_refused(server, alice):
     session = session_for(server, alice)
     header = struct.pack(">4sBBIBB16s", b"XXK9", 1, 1, 65536, 3, 1, bytes(16))
-    status, _, body = server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(os.urandom(32)),
-        "keyset": b64(header + os.urandom(100))}, token=session)
+    status, _, body = server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, os.urandom(32), b64(header + os.urandom(100))),
+        token=session)
     assert status == 400 and "not a SecretSpace keyset" in body["error"]
 
 

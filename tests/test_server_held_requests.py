@@ -22,6 +22,8 @@ from test_server_v2_sharing import (carol, members, post_rotate,  # noqa: F401
                                     team_up)
 from test_server_v2_vaults import (bob, create_body, me, sealed_name,  # noqa: F401
                                    vault_dir)
+from signed_login import (keyset_body, login_key_body,  # noqa: E402
+                          sign_recovery)
 import secretspace_server                                           # noqa: E402
 
 
@@ -155,10 +157,10 @@ def test_an_upload_to_a_deleted_vault_does_not_bring_its_folder_back(server, own
     assert not os.path.exists(vault_dir(server, owners.vid))
 
 
-def change_password(server, session):
+def change_password(server, session, account):
     key = os.urandom(32)
-    assert server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(key), "keyset": keyset_blob()}, token=session)[0] == 200
+    assert server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, account, key, keyset_blob()), token=session)[0] == 200
     return key
 
 
@@ -169,16 +171,17 @@ def account_file(server, name):
 
 
 ACCOUNT_CALLS = {
-    "keyset": lambda: ("PUT", "/v2/me/keyset", {"login_key": b64(bytes(32)),
-                                                "keyset": keyset_blob()}),
-    "signing key": lambda: ("PUT", "/v2/me/signing-key",
+    "keyset": lambda s, a: ("PUT", "/v2/me/keyset", keyset_body(
+        s, a, bytes(32), keyset_blob())),
+    "login key": lambda s, a: ("PUT", "/v2/me/login-key", login_key_body(s, a)),
+    "signing key": lambda s, a: ("PUT", "/v2/me/signing-key",
                             {"signing_key": b64(os.urandom(32))}),
-    "pq keys": lambda: ("PUT", "/v2/me/pq-keys", pq_fields()),
-    "proof": lambda: ("PUT", "/v2/me/recovery-proof",
+    "pq keys": lambda s, a: ("PUT", "/v2/me/pq-keys", pq_fields()),
+    "proof": lambda s, a: ("PUT", "/v2/me/recovery-proof",
                       {"recovery_proof": b64(os.urandom(32))}),
-    "phrase": lambda: ("PUT", "/v2/me/recovery", {
+    "phrase": lambda s, a: ("PUT", "/v2/me/recovery", {
         "recovery": keyset_blob(bytes(16), 0, 0, 0, 0)}),
-    "vault": lambda: ("POST", "/v2/vaults", create_body()),
+    "vault": lambda s, a: ("POST", "/v2/vaults", create_body()),
 }
 
 
@@ -187,8 +190,8 @@ def test_a_session_that_ended_meanwhile_changes_nothing(server, alice, what):
     """The owner changes the password because it leaked: the request someone
     else holds open must not set another one afterwards."""
     stolen, mine = session_for(server, alice), session_for(server, alice)
-    held = Held(server, *ACCOUNT_CALLS[what](), stolen)
-    key = change_password(server, mine)
+    held = Held(server, *ACCOUNT_CALLS[what](server, alice), stolen)
+    key = change_password(server, mine, alice)
     before = account_file(server, "alice")
     assert held.finish()[0] == 401
     assert account_file(server, "alice") == before
@@ -198,7 +201,8 @@ def test_a_session_that_ended_meanwhile_changes_nothing(server, alice, what):
 @pytest.mark.parametrize("end", ["disabled", "deleted"])
 def test_an_account_an_admin_turned_off_changes_nothing(server, alice, end):
     accounts = secretspace_server.accounts_of(server.httpd)
-    held = Held(server, *ACCOUNT_CALLS["vault"](), session_for(server, alice))
+    held = Held(server, *ACCOUNT_CALLS["vault"](server, alice),
+                session_for(server, alice))
     if end == "disabled":
         accounts.set_disabled("alice", True)
     else:
@@ -225,12 +229,20 @@ def test_a_check_that_was_right_before_a_change_opens_nothing_after_it(
     assert signup(server, alice, recovery_proof=b64(proof))[0] == 201
     accounts = secretspace_server.accounts_of(server.httpd)
     real = secretspace_server.login_key_matches
+    session = session_for(server, alice)
+    change = keyset_body(server, alice, bytes(32), keyset_blob())
+    recovery = sign_recovery(server, alice, {
+        "username": "alice", "recovery_proof": b64(proof),
+        "login_key": b64(bytes(32)), "keyset": alice.keyset,
+        "recovery": alice.recovery})
 
     def slow(key, stored):
         done = real(key, stored)
         if call == "login":
-            accounts.change_keyset("alice", {"login_key": b64(bytes(32)),
-                                             "keyset": keyset_blob()}, None)
+            assert server.request("PUT", "/v2/me/keyset", change,
+                                  token=session)[0] == 200
+            assert server.request("POST", "/v2/logout", {},
+                                  token=session)[0] == 200
         else:
             accounts.set_disabled("alice", True)
         return done
@@ -238,10 +250,8 @@ def test_a_check_that_was_right_before_a_change_opens_nothing_after_it(
     if call == "login":
         assert login(server, alice)[0] == 401
     else:
-        assert server.request("POST", "/v2/recovery", {
-            "username": "alice", "recovery_proof": b64(proof),
-            "login_key": b64(bytes(32)), "keyset": alice.keyset,
-            "recovery": alice.recovery}, token=None)[0] == 401
+        assert server.request("POST", "/v2/recovery", recovery,
+                              token=None)[0] == 401
     assert os.listdir(os.path.join(accounts.root, "sessions")) == [] \
         if os.path.isdir(os.path.join(accounts.root, "sessions")) else True
 
@@ -263,7 +273,7 @@ def test_a_slow_reader_does_not_hold_the_lock(server, alice, monkeypatch):
     session = session_for(server, alice)
     monkeypatch.setattr(secretspace_server.Handler, "_send", send)
     assert put_vault(server, session, alice.vault, vault_blob(alice.vault))[0] == 200
-    change_password(server, session)
+    change_password(server, session, alice)
     assert held and not any(held)
 
 
@@ -287,10 +297,10 @@ def test_the_recovery_copys_signature_is_kept_and_returned(server):
         "recovery": recovery_copy(), "recovery_sig": other},
         token=session)[0] == 200
     assert me(server, session)["recovery_sig"] == other
-    assert server.request("POST", "/v2/recovery", {
+    assert server.request("POST", "/v2/recovery", sign_recovery(server, alice, {
         "username": "alice", "recovery_proof": b64(proof),
         "login_key": b64(alice.login_key), "keyset": alice.keyset,
-        "recovery": recovery_copy(), "recovery_sig": SIG}, token=None)[0] == 200
+        "recovery": recovery_copy(), "recovery_sig": SIG}), token=None)[0] == 200
     assert me(server, session_for(server, alice))["recovery_sig"] == SIG
 
 
@@ -308,7 +318,7 @@ def test_a_password_change_keeps_it(server):
     alice = Account("alice")
     assert signup(server, alice, recovery_sig=SIG)[0] == 201
     session = session_for(server, alice)
-    change_password(server, session)
+    change_password(server, session, alice)
     assert me(server, session)["recovery_sig"] == SIG
 
 

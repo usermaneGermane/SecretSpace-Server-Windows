@@ -1,2 +1,4 @@
-# The server is standard library only; the tests need pytest.
+# The server is standard library only; the tests need pytest, and cryptography
+# to sign logins with (tests/signed_login.py).
 pytest>=8
+cryptography>=42
