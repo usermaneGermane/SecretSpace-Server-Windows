@@ -664,12 +664,12 @@ class Claim:
                 self.certificate == "-":
             return              # plain http, and nothing to compare with
         raise V2Error(421, "This server does not know the address you use "
-                           f"({self.origin}), so it refused the login. If "
-                           "there is a reverse proxy in front of it, its admin "
-                           "enters this address on the server: " +
-                           setup_command("public-urls " + self.origin) +
-                           ". If there should be none, someone may be between "
-                           "you and the server: do not use this connection.")
+                           f"({self.origin}), so it refused the login. "
+                           "Someone may be between you and the server: do not "
+                           "use this connection. Only if its admin put a "
+                           "reverse proxy in front of it: they enter this "
+                           "address on the server, with " +
+                           setup_command("public-urls " + self.origin))
 
 
 # ===========================================================================
