@@ -72,7 +72,7 @@ def everywhere(admin, monkeypatch, capsys):  # noqa: F811
         monkeypatch.setattr(admin.httpd, "log_addresses", mode)
         monkeypatch.setattr(admin.accounts, "log_addresses", mode)
         admin.state.networks = secretspace_server.parse_admin_networks(
-            "203.0.113.0/24")
+            "203.0.113.0/24,127.0.0.0/8")   # 127...: the real connection
         real = secretspace_server.SyncServer.finish_request
         monkeypatch.setattr(
             secretspace_server.SyncServer, "finish_request",
@@ -161,6 +161,7 @@ def store_with_old_lines(tmp_path, days):
     vault = os.path.join(store.vaults.root, "ab" * 16)
     gone = os.path.join(store.root, "deleted", "cd" * 16 + "-20260101T000000Z")
     files = [os.path.join(store.root, "logins.log"),
+             os.path.join(store.root, "attempts.log"),
              os.path.join(vault, "audit.log"), os.path.join(gone, "audit.log")]
     for path in files:
         put(path + ".1", line(400), line(100))
@@ -178,7 +179,7 @@ def test_by_default_no_line_is_ever_removed(tmp_path):
 
 def test_lines_older_than_the_days_go_from_every_log(tmp_path):
     store, files = store_with_old_lines(tmp_path, 30)
-    assert store.prune_audit(NOW) == 3 * 4
+    assert store.prune_audit(NOW) == 4 * 4
     for path in files:
         assert text(path) == line(29) + line(0)
         assert not os.path.exists(path + ".1")   # nothing was left in it
@@ -188,7 +189,7 @@ def test_lines_older_than_the_days_go_from_every_log(tmp_path):
 
 def test_a_dot_one_file_keeps_its_newer_lines(tmp_path):
     store, files = store_with_old_lines(tmp_path, 200)
-    assert store.prune_audit(NOW) == 3
+    assert store.prune_audit(NOW) == 4
     for path in files:
         assert text(path + ".1") == line(100)
         assert text(path).count("\n") == 4

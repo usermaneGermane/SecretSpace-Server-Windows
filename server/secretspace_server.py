@@ -24,6 +24,7 @@ install. See README.md for deployment.
 
 import collections
 import csv
+import errno
 import html
 import io
 import ipaddress
@@ -63,7 +64,8 @@ HISTORY_LIMIT = 20
 MIN_BLOB_BYTES = 28
 
 #: Same rule the client applies, because these become directory names.
-VALID_USER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,62})$")
+#: Used with fullmatch only: "$" would also let a name end in a line break.
+VALID_USER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._ -]{0,62})")
 WINDOWS_RESERVED = {
     "con", "prn", "aux", "nul",
     *(f"com{i}" for i in range(1, 10)),
@@ -74,7 +76,36 @@ WINDOWS_RESERVED = {
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 
-_lock = threading.Lock()
+#: One change to the store at a time. Reentrant: a request's rights are looked
+#: at again inside it (AccountStore.still_allowed) around the change itself,
+#: which takes it as well.
+_lock = threading.RLock()
+
+#: What a log line may not hold as it came: line breaks and other control
+#: characters (a stranger could write lines of their own), and the characters
+#: that turn the text around them.
+_LOG_UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e"
+                         "\u2066-\u2069]")
+#: The longest request line a log line holds.
+LOG_REQUEST_MAX = 400
+
+
+def log_safe(text) -> str:
+    """``text`` with what does not belong in a log line written out
+    (\\x0a for a line break)."""
+    return _LOG_UNSAFE.sub(
+        lambda found: "\\x%02x" % ord(found.group()) if ord(found.group()) < 256
+        else "\\u%04x" % ord(found.group()), str(text))
+
+
+def logged_request(line: str) -> str:
+    """A request line for the access log: no query string, and nothing that
+    could end the quotes it stands in."""
+    line = re.sub(r"\?\S*", "", line, count=1)
+    if len(line) > LOG_REQUEST_MAX:
+        line = line[:LOG_REQUEST_MAX] + "..."
+    return log_safe(line.replace("\\", "\\\\").replace('"', "\\x22"))
+
 
 # ---------------------------------------------------------------------------
 # Names
@@ -160,7 +191,7 @@ def utc_now() -> str:
 
 
 def valid_username(name: str) -> bool:
-    if not name or not VALID_USER.match(name):
+    if not name or not VALID_USER.fullmatch(name):
         return False
     return name.rstrip(". ").lower() not in WINDOWS_RESERVED
 
@@ -312,14 +343,34 @@ SESSION_SECONDS = 12 * 3600
 LOGIN_KEY_LEN = 32
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 14, 8, 1
 
-#: Wrong logins per username before it is paused, the window they are counted
-#: in, and the pause. The Login Key cannot be guessed; this is about noise.
+#: Wrong logins for one name from one address before that address waits, the
+#: window they are counted in, and the wait. By address (5.4.0), so a stranger
+#: cannot pause the owner's own devices. The Login Key cannot be guessed; this
+#: is about noise.
 MAX_LOGIN_FAILURES = 10
 FAILURE_WINDOW = 15 * 60
 LOCKOUT_SECONDS = 60
-#: Names whose wrong logins are counted at once. Names nobody has are counted
-#: too, so without a limit made-up ones would fill the memory.
+#: And for one name from everywhere together, as (tries at once, tries that
+#: come back per minute): however many addresses someone has, this is all they
+#: get. An address the name logged in from since the server started
+#: (KNOWN_ADDRESSES of them are remembered, the last ones) does not wait for
+#: it.
+NAME_FAILURES = (100, 6)
+KNOWN_ADDRESSES = 16
+#: Names, and pairs of a name and an address, counted at once. Names nobody
+#: has are counted too, so without a limit made-up ones would fill the memory.
 MAX_NAMES_COUNTED = 10000
+#: What a try during a pause costs its address (ADDRESS_FAILURES): little, as
+#: a device with an old password goes on trying beside others that sync, but
+#: not nothing, or one address could go on for ever.
+PAUSED_TRY_COST = 0.05
+
+#: scrypt runs at the same time, for the logins of apps and for those of the
+#: admin page. Each takes 16 or 32 MB and a processor, and anyone may ask.
+SCRYPT_AT_ONCE = 4
+ADMIN_SCRYPT_AT_ONCE = 2
+_scrypt_slots = threading.BoundedSemaphore(SCRYPT_AT_ONCE)
+_admin_scrypt_slots = threading.BoundedSemaphore(ADMIN_SCRYPT_AT_ONCE)
 
 #: What one address may do without a login, as (tries at once, tries that come
 #: back per minute). Asking about a name (pre-login, recovery copy) counts
@@ -338,7 +389,7 @@ TOO_MANY_FROM_ADDRESS = ("Too many attempts from this address. Wait a minute, "
 #: account that does not exist (see AccountStore.prelogin).
 DEFAULT_KDF = {"memory_kib": 65536, "passes": 3, "lanes": 1}
 
-VAULT_ID = re.compile(r"^[0-9a-f]{32}$")
+VAULT_ID = re.compile(r"[0-9a-f]{32}")      # fullmatch, as VALID_USER
 ROLES = ("owner", "editor", "reader")
 ROLES_THAT_WRITE = ("owner", "editor")
 
@@ -500,8 +551,16 @@ _VAULT_MAGIC = b"SSV4"
 FORMAT_OLD, FORMAT_NOW = 1, 2
 
 
+#: The most a recovery copy's signature (``recovery_sig``) may take, in
+#: base64: room for an Ed25519 and an ML-DSA one.
+RECOVERY_SIG_MAX = 8 * 1024
+
+
 class V2Error(Exception):
     """A refusal with its HTTP status and the message the user sees."""
+
+    #: Said before for the same pause: not for the log again.
+    repeated = False
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -520,6 +579,21 @@ def _unb64(text, what: str, length: int = None) -> bytes:
 
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
+
+
+def _recovery_sig(body: dict) -> str:
+    """
+    The signature that may come with a recovery copy (5.4.0): the account's
+    own, so its devices can tell a copy one of them made from one this server
+    made up. Kept and handed out, never checked here. "" when none came: an
+    older app's copy must not stand beside the signature of the copy before.
+    """
+    value = body.get("recovery_sig")
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or len(value) > RECOVERY_SIG_MAX:
+        raise V2Error(400, "The recovery copy's signature is not valid.")
+    return _b64(_unb64(value, "The recovery copy's signature"))
 
 
 def keyset_kdf(sealed: str, recovery: bool = False) -> dict:
@@ -548,17 +622,20 @@ def keyset_format(sealed: str) -> int:
 
 def hash_login_key(login_key: bytes, salt: bytes = None) -> dict:
     salt = salt or os.urandom(16)
-    digest = hashlib.scrypt(login_key, salt=salt, n=SCRYPT_N, r=SCRYPT_R,
-                            p=SCRYPT_P, dklen=32)
+    with _scrypt_slots:
+        digest = hashlib.scrypt(login_key, salt=salt, n=SCRYPT_N, r=SCRYPT_R,
+                                p=SCRYPT_P, dklen=32)
     return {"salt": _b64(salt), "hash": _b64(digest), "n": SCRYPT_N,
             "r": SCRYPT_R, "p": SCRYPT_P}
 
 
 def login_key_matches(login_key: bytes, stored: dict) -> bool:
     try:
-        digest = hashlib.scrypt(login_key, salt=base64.b64decode(stored["salt"]),
-                                n=int(stored["n"]), r=int(stored["r"]),
-                                p=int(stored["p"]), dklen=32)
+        with _scrypt_slots:
+            digest = hashlib.scrypt(
+                login_key, salt=base64.b64decode(stored["salt"]),
+                n=int(stored["n"]), r=int(stored["r"]), p=int(stored["p"]),
+                dklen=32)
         return hmac.compare_digest(digest, base64.b64decode(stored["hash"]))
     except Exception:
         return False
@@ -612,6 +689,17 @@ def logged_address(address, mode: str) -> str:
     return str(network.network_address)
 
 
+def counted_address(address) -> str:
+    """What the limits count ``address`` as: itself, or for IPv6 its /64
+    network, which is what one customer gets."""
+    ip = _ip(address)
+    if ip is None:
+        return str(address)[:64]
+    if ip.version == 6 and not ip.is_loopback:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 class AddressLimit:
     """
     How often one address may try something: ``size`` times at once, and
@@ -628,13 +716,9 @@ class AddressLimit:
     def _key(address):
         """What is counted, or None for this machine (not limited)."""
         ip = _ip(address)
-        if ip is None:
-            return str(address)[:64]
-        if ip.is_loopback:
+        if ip is not None and ip.is_loopback:
             return None
-        if ip.version == 6:
-            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
-        return str(ip)
+        return counted_address(address)
 
     def take(self, address) -> bool:
         """One try, counted now: False when none is left."""
@@ -657,12 +741,12 @@ class AddressLimit:
             entry[0] += 1
             return True
 
-    def give_back(self, address) -> None:
-        """That try does not count after all."""
+    def give_back(self, address, amount: float = 1) -> None:
+        """That try does not count after all (or only partly)."""
         with self._lock:
             entry = self._used.get(self._key(address))
             if entry:
-                entry[0] = max(0.0, entry[0] - 1)
+                entry[0] = max(0.0, entry[0] - amount)
 
     def first_refusal(self, address) -> bool:
         """Is this the first refusal since the address was last quiet? (One
@@ -673,6 +757,14 @@ class AddressLimit:
                 return False
             entry[2] = True
             return True
+
+
+class NameLimit(AddressLimit):
+    """The same for one name, whatever the address (NAME_FAILURES)."""
+
+    @staticmethod
+    def _key(name):
+        return str(name).lower()[:64]
 
 
 class AccountStore:
@@ -687,7 +779,11 @@ class AccountStore:
         self.tries = AddressLimit(*ADDRESS_FAILURES)
         self.root = os.path.join(os.path.abspath(store_root), V2_DIR)
         self.vaults = Store(os.path.join(self.root, "vaults"))
-        self._failures = {}               # username (lower) -> [times]
+        self.names = NameLimit(*NAME_FAILURES)
+        # (username (lower), counted_address) -> [[times], pause logged]
+        self._failures = collections.OrderedDict()
+        # username (lower) -> the addresses it logged in from, newest last
+        self._known = collections.OrderedDict()
         self._failure_lock = threading.Lock()
         self._audit_lock = threading.Lock()
 
@@ -718,6 +814,13 @@ class AccountStore:
             return os.path.join(self.root, "logins.log")
         return os.path.join(self.vaults.root, vault_id, "audit.log")
 
+    def _attempts_path(self) -> str:
+        """The log of what failed (events ending in _failed and _paused).
+        Strangers can cause those, any number of times, so they have a file
+        of their own (5.4.0): they push out only each other, never who logged
+        in and what an admin did."""
+        return os.path.join(self.root, "attempts.log")
+
     def audit(self, vault_id, event: str, by: str, address: str = "",
               **details) -> None:
         """
@@ -730,6 +833,8 @@ class AccountStore:
                 "address": logged_address(address, self.log_addresses)}
         line.update(details)
         path = self._audit_path(vault_id)
+        if vault_id is None and event.endswith(("_failed", "_paused")):
+            path = self._attempts_path()
         try:
             with self._audit_lock:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -752,8 +857,8 @@ class AccountStore:
                 folders += [os.path.join(parent, n) for n in os.listdir(parent)]
             except OSError:
                 pass
-        paths = [self._audit_path()] + [os.path.join(f, "audit.log")
-                                        for f in folders]
+        paths = [self._audit_path(), self._attempts_path()] + [
+            os.path.join(f, "audit.log") for f in folders]
         return [p + end for p in paths for end in (".1", "")]
 
     def prune_audit(self, now: float = None) -> int:
@@ -886,7 +991,9 @@ class AccountStore:
             field: kdf[field] for field in (*DEFAULT_KDF, "salt")}}
 
     # -- sign-up ------------------------------------------------------------
-    def create_account(self, body: dict) -> dict:
+    def create_account(self, body: dict, allowed=None) -> dict:
+        """``allowed``: called once more inside the lock, right before the
+        account is made; raises when signing up was closed meanwhile."""
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
             raise V2Error(400, "Not a valid username.")
@@ -904,10 +1011,13 @@ class AccountStore:
             proof = hash_login_key(_unb64(proof, "The recovery proof",
                                           RECOVERY_PROOF_LEN))
         vault_id = body.get("personal_vault")
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id):
             raise V2Error(400, "The personal vault id is not valid.")
+        recovery_sig = _recovery_sig(body)
 
         with _lock:
+            if allowed is not None:
+                allowed()
             if self._read_json(self._account_path(username)) is not None:
                 raise V2Error(409, f"There is already an account called "
                                    f"“{username}” on this server.")
@@ -926,6 +1036,7 @@ class AccountStore:
                 "recovery_check": proof,
                 "keyset": body["keyset"],
                 "recovery": body["recovery"],
+                "recovery_sig": recovery_sig,
                 "kdf": kdf,
                 "format": keyset_format(body["keyset"]),
                 "personal_vault": vault_id,
@@ -934,43 +1045,77 @@ class AccountStore:
         return {"username": username, "personal_vault": vault_id}
 
     # -- logging in ---------------------------------------------------------
-    def _paused(self, username: str) -> bool:
+    def _count_try(self, username: str, address: str) -> None:
+        """
+        Count one try at a name's login or recovery, before the slow check (so
+        that many at the same time do not all pass), or refuse it: 429 while
+        the name is paused for this address, or for everyone it does not know.
+        _try_worked takes a try that was right off the count again.
+        """
+        name, where = username.lower(), counted_address(address)
         now = time.time()
+        refused = first = False
         with self._failure_lock:
-            recent = [t for t in self._failures.pop(username.lower(), [])
-                      if now - t < FAILURE_WINDOW]
-            if recent:
-                self._failures[username.lower()] = recent
-            return (len(recent) >= MAX_LOGIN_FAILURES
-                    and now - recent[-1] < LOCKOUT_SECONDS)
-
-    def _failed(self, username: str) -> None:
+            entry = self._failures.pop((name, where), None) or [[], False]
+            entry[0] = [t for t in entry[0] if now - t < FAILURE_WINDOW]
+            if entry[0]:
+                self._failures[name, where] = entry
+            if len(entry[0]) >= MAX_LOGIN_FAILURES \
+                    and now - entry[0][-1] < LOCKOUT_SECONDS:
+                refused, first, entry[1] = True, not entry[1], True
+            known = where in self._known.get(name, ())
+        if not refused and not known and not self.names.take(name):
+            refused, first = True, self.names.first_refusal(name)
+        if refused:
+            error = V2Error(429, "Too many wrong attempts for this account. "
+                                 "Wait a minute, then try again.")
+            error.repeated = not first
+            raise error
         with self._failure_lock:
-            self._failures.setdefault(username.lower(), []).append(time.time())
+            entry = self._failures.setdefault((name, where), [[], False])
+            # Only the newest matter.
+            entry[0] = [*entry[0], now][-MAX_LOGIN_FAILURES:]
+            entry[1] = False
             while len(self._failures) > MAX_NAMES_COUNTED:
-                del self._failures[next(iter(self._failures))]
+                self._failures.popitem(last=False)
 
-    def login(self, body: dict) -> dict:
+    def _try_worked(self, username: str, address: str) -> None:
+        """The try just counted was right: this address starts from none, and
+        the name no longer makes it wait for what others do."""
+        name, where = username.lower(), counted_address(address)
+        with self._failure_lock:
+            self._failures.pop((name, where), None)
+            known = self._known.pop(name, [])
+            new = where not in known
+            self._known[name] = [w for w in known if w != where][
+                1 - KNOWN_ADDRESSES:] + [where]
+            while len(self._known) > MAX_NAMES_COUNTED:
+                self._known.popitem(last=False)
+        if new:                             # a known one was never counted
+            self.names.give_back(name)
+
+    def login(self, body: dict, address: str = "") -> dict:
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         login_key = _unb64(body.get("login_key"), "The login key", LOGIN_KEY_LEN)
-        if self._paused(username):
-            raise V2Error(429, "Too many wrong attempts for this account. "
-                               "Wait a minute, then try again.")
+        self._count_try(username, address)
         record = self.account(username)
         # Hash even when there is no such account, so the answer takes as long
         # either way and its timing does not tell which names exist.
         stored = record["login"] if record else _NOBODY
         ok = login_key_matches(login_key, stored) and record is not None
-        if not ok or record.get("disabled"):
-            self._failed(username)
-            raise V2Error(401, "Wrong username, master password or Secret Key.")
-        with self._failure_lock:
-            self._failures.pop(username.lower(), None)
         token = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
-        self._write_json(self._session_path(token), {
-            "username": username, "expires": time.time() + SESSION_SECONDS})
+        with _lock:
+            # The check above took a while: the password may have been changed
+            # (which ends every session) or the account turned off since.
+            now = self.account(username) if ok else None
+            if not now or now.get("disabled") or now["login"] != stored:
+                raise V2Error(401, "Wrong username, master password or "
+                                   "Secret Key.")
+            self._write_json(self._session_path(token), {
+                "username": username, "expires": time.time() + SESSION_SECONDS})
+        self._try_worked(username, address)
         self._drop_expired_sessions()
         return {"session": token, "username": username,
                 "expires_in": SESSION_SECONDS}
@@ -995,6 +1140,33 @@ class AccountStore:
         if not record or record.get("disabled"):
             return None
         return record["username"]
+
+    def still_allowed(self, token: str, username: str) -> None:
+        """
+        For a change, inside _lock: is this session still the user's? A
+        request is checked when it arrives, but its body can take its time,
+        and a login ended meanwhile (a new password, a disabled account) must
+        not change anything any more.
+        """
+        if self.session_user(token) != username:
+            raise V2Error(401, "Not logged in, or the login has expired.")
+
+    def still_member(self, username: str, vault_id: str, roles,
+                     generation: int = None) -> None:
+        """The same for a vault: is the user still in it with one of
+        ``roles``, and is its key the one from when the request began
+        (``generation``, None: does not matter)?"""
+        role = self.role(username, vault_id)
+        if role is None:
+            raise V2Error(404, "No such vault.")
+        if role not in roles:
+            raise V2Error(403, "Only an owner of this vault can do that."
+                          if tuple(roles) == ("owner",) else
+                          "You can read this vault but not change it.")
+        if generation is not None and \
+                self.key_generation(vault_id) != generation:
+            raise V2Error(409, "The vault's key was changed in the meantime. "
+                               "Sync, then try again.")
 
     def logout(self, token: str) -> None:
         try:
@@ -1065,6 +1237,7 @@ class AccountStore:
                 **_pq_view(record),
                 "can_recover": bool(record.get("recovery_check")),
                 "keyset": record["keyset"], "recovery": record["recovery"],
+                "recovery_sig": record.get("recovery_sig", ""),
                 "kdf": record["kdf"], "personal_vault": vault_id,
                 "format": self.account_format(record),
                 "vaults": vaults}
@@ -1102,7 +1275,8 @@ class AccountStore:
             if new_format > had:
                 record["converted_at"] = utc_now()
             self._write_json(self._account_path(username), record)
-        self._drop_expired_sessions(user_to_end=username, keep_token=keep_token)
+            self._drop_expired_sessions(user_to_end=username,
+                                        keep_token=keep_token)
         return new_format > had
 
     def set_signing_key(self, username: str, body: dict) -> None:
@@ -1168,9 +1342,11 @@ class AccountStore:
         """A new 12-word phrase: the keyset under it replaces the old copy,
         so the old phrase opens nothing from now on."""
         keyset_kdf(body.get("recovery"), recovery=True)
+        recovery_sig = _recovery_sig(body)
         with _lock:
             record = self.account(username)
             record.update({"recovery": body["recovery"],
+                           "recovery_sig": recovery_sig,
                            "recovery_changed_at": utc_now()})
             self._write_json(self._account_path(username), record)
 
@@ -1202,7 +1378,7 @@ class AccountStore:
         return {"username": name,
                 "recovery": _b64(header + filler[:_RECOVERY_BODY])}
 
-    def recover(self, body: dict) -> dict:
+    def recover(self, body: dict, address: str = "") -> dict:
         """
         A forgotten master password: the device opened the recovery copy
         with the phrase, proves it holds the account's keys, and sends the
@@ -1217,40 +1393,39 @@ class AccountStore:
         login_key = _unb64(body.get("login_key"), "The login key", LOGIN_KEY_LEN)
         kdf = keyset_kdf(body.get("keyset"))
         keyset_kdf(body.get("recovery"), recovery=True)
-        if self._paused(username):
-            raise V2Error(429, "Too many wrong attempts for this account. "
-                               "Wait a minute, then try again.")
+        recovery_sig = _recovery_sig(body)
+        self._count_try(username, address)
         record = self.account(username)
         stored = (record or {}).get("recovery_check")
         # Hash even when there is nothing to compare with, as login does.
-        ok = login_key_matches(proof, stored or _NOBODY) \
-            and stored is not None and not record.get("disabled")
-        if not ok:
-            self._failed(username)
-            # One answer for a wrong proof, no such account, a disabled one
-            # and one that never sent its proof: anyone can ask.
-            raise V2Error(401, "The recovery phrase does not open this account "
-                               "on this server. (If the account has not synced "
-                               "since SecretSpace 3.0, first sync it once from a "
-                               "device that still has it.)")
-        with self._failure_lock:
-            self._failures.pop(username.lower(), None)
-        new_format = keyset_format(body["keyset"])
-        if new_format < self.account_format(record):
-            raise V2Error(409, "This account was converted to the new format "
-                               "on another device. Update SecretSpace on "
-                               "this one.")
+        ok = login_key_matches(proof, stored or _NOBODY) and stored is not None
         with _lock:
-            record = self.account(username)
+            # As login: what was checked must still be so.
+            record = self.account(username) if ok else None
+            if not record or record.get("disabled") or \
+                    record.get("recovery_check") != stored:
+                # One answer for a wrong proof, no such account, a disabled
+                # one and one that never sent its proof: anyone can ask.
+                raise V2Error(401, "The recovery phrase does not open this "
+                                   "account on this server. (If the account "
+                                   "has not synced since SecretSpace 3.0, "
+                                   "first sync it once from a device that "
+                                   "still has it.)")
+            self._try_worked(username, address)
+            new_format = keyset_format(body["keyset"])
+            if new_format < self.account_format(record):
+                raise V2Error(409, "This account was converted to the new "
+                                   "format on another device. Update "
+                                   "SecretSpace on this one.")
             record.update({"login": hash_login_key(login_key),
                            "keyset": body["keyset"], "kdf": kdf,
-                           "format": max(new_format,
-                                         self.account_format(record)),
+                           "format": new_format,
                            "recovery": body["recovery"],
+                           "recovery_sig": recovery_sig,
                            "password_changed_at": utc_now(),
                            "recovered_at": utc_now()})
             self._write_json(self._account_path(username), record)
-        self._drop_expired_sessions(user_to_end=username)
+            self._drop_expired_sessions(user_to_end=username)
         return {"username": username}
 
     def find_account(self, name: str):
@@ -1294,7 +1469,7 @@ class AccountStore:
         the owner's public key, and the name only sealed under the vault key.
         """
         vault_id = body.get("id")
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id):
             raise V2Error(400, "The vault id is not valid.")
         name = self._sealed_name(body)
         wrapped = _wrapped_key(body.get("wrapped_key"), "The vault key")
@@ -1691,13 +1866,15 @@ class AccountStore:
 
     def new_signup_code(self) -> str:
         code = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
-        self._write_json(os.path.join(self.root, SIGNUP_FILE),
-                         {"open": True, "code": code, "set_at": utc_now()})
+        with _lock:
+            self._write_json(os.path.join(self.root, SIGNUP_FILE),
+                             {"open": True, "code": code, "set_at": utc_now()})
         return code
 
     def close_signup(self) -> None:
-        self._write_json(os.path.join(self.root, SIGNUP_FILE),
-                         {"open": False, "code": "", "set_at": utc_now()})
+        with _lock:
+            self._write_json(os.path.join(self.root, SIGNUP_FILE),
+                             {"open": False, "code": "", "set_at": utc_now()})
 
     def usernames(self) -> list:
         folder = os.path.join(self.root, "accounts")
@@ -1760,7 +1937,7 @@ class AccountStore:
         for name in self.usernames():
             record = self.account(name) or {}
             vaults = [record.get("personal_vault")] + list(record.get("vaults", []))
-            vaults = [v for v in vaults if v and VAULT_ID.match(v)]
+            vaults = [v for v in vaults if v and VAULT_ID.fullmatch(v)]
             out.append({"username": name, "created_at": record.get("created_at", ""),
                         "last_login": logins.get(name, ""),
                         "vaults": len(vaults),
@@ -1773,7 +1950,7 @@ class AccountStore:
         """Every vault as the admin page shows it: what the server itself
         knows. A vault's name is sealed under its key, so it is not here."""
         try:
-            ids = sorted(n for n in os.listdir(self.vaults.root) if VAULT_ID.match(n))
+            ids = sorted(n for n in os.listdir(self.vaults.root) if VAULT_ID.fullmatch(n))
         except OSError:
             return []
         out = []
@@ -1808,7 +1985,7 @@ class AccountStore:
         wrapped key go. The key is not changed (the server cannot): an owner
         gives the vault a new key from a device afterwards.
         """
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id):
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id):
             raise V2Error(404, "There is no such vault.")
         with _lock:
             members = self._read_json(self._members_path(vault_id))
@@ -1834,7 +2011,7 @@ class AccountStore:
 
     def admin_delete_vault(self, vault_id: str) -> None:
         """The admin deletes a shared vault (kept in _v2/deleted)."""
-        if not isinstance(vault_id, str) or not VAULT_ID.match(vault_id) or \
+        if not isinstance(vault_id, str) or not VAULT_ID.fullmatch(vault_id) or \
                 not os.path.isdir(os.path.join(self.vaults.root, vault_id)):
             raise V2Error(404, "There is no such vault.")
         self.delete_vault("", vault_id)
@@ -1858,8 +2035,8 @@ class AccountStore:
                 raise V2Error(404, "There is no such account.")
             record["disabled"] = bool(disabled)
             self._write_json(self._account_path(name), record)
-        if disabled:
-            self._drop_expired_sessions(user_to_end=name)
+            if disabled:
+                self._drop_expired_sessions(user_to_end=name)
 
     def delete_account(self, name: str) -> dict:
         """
@@ -1872,7 +2049,7 @@ class AccountStore:
             record = self.account(name)
             if record is None:
                 raise V2Error(404, "There is no such account.")
-            shared = [v for v in record.get("vaults", []) if VAULT_ID.match(v or "")]
+            shared = [v for v in record.get("vaults", []) if VAULT_ID.fullmatch(v or "")]
             alone, blocked = [], []
             for vault_id in shared:
                 members = self._read_json(self._members_path(vault_id)) or {}
@@ -1900,27 +2077,42 @@ class AccountStore:
             os.makedirs(graveyard, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             for vault_id in gone:
-                if vault_id and VAULT_ID.match(vault_id) and \
+                if vault_id and VAULT_ID.fullmatch(vault_id) and \
                         os.path.isdir(os.path.join(self.vaults.root, vault_id)):
                     os.replace(os.path.join(self.vaults.root, vault_id),
                                os.path.join(graveyard, f"{vault_id}-{stamp}"))
             os.replace(self._account_path(name),
                        os.path.join(graveyard, f"account-{name.lower()}-{stamp}.json"))
-        self._drop_expired_sessions(user_to_end=name)
+            self._drop_expired_sessions(user_to_end=name)
         self.admin_labels.forget([v for v in gone if v])
         return {"vaults_deleted": len([v for v in gone if v]),
                 "vaults_left": len(shared) - len(alone)}
 
     def vault_count(self) -> int:
         try:
-            return len([n for n in os.listdir(self.vaults.root) if VAULT_ID.match(n)])
+            return len([n for n in os.listdir(self.vaults.root) if VAULT_ID.fullmatch(n)])
         except OSError:
             return 0
 
     def login_log(self, limit: int) -> list:
-        """The newest lines of the log of logins (and admin actions), newest first."""
+        """The newest lines of the log of logins (with admin actions) and of
+        the failed tries, newest first. When there are more than ``limit``,
+        each kind has at least half of it: a flood of failed tries leaves the
+        logins in sight."""
+        done = self._login_lines(self._audit_path())[-limit:]
+        failed = self._login_lines(self._attempts_path())[-limit:]
+        failed = failed[-max(limit - len(done), limit // 2, 1):]
+        done = done[-max(limit - len(failed), 0):] \
+            if limit > len(failed) else []
+        # Both are in the order they were written; sorted() keeps it within
+        # one second.
+        return sorted(done + failed,
+                      key=lambda line: str(line.get("at", "")))[::-1]
+
+    def _login_lines(self, path: str) -> list:
+        """Every line of a log and its .1, oldest first."""
         lines = []
-        for path in (self._audit_path() + ".1", self._audit_path()):
+        for path in (path + ".1", path):
             try:
                 with self._audit_lock, open(path, encoding="utf-8") as f:
                     for text in f:
@@ -1932,11 +2124,11 @@ class AccountStore:
                             lines.append(line)
             except OSError:
                 pass
-        return lines[::-1][:limit]
+        return lines
 
     def role(self, username: str, vault_id: str):
         """This user's role in the vault, or None (also for no such vault)."""
-        if not VAULT_ID.match(vault_id or ""):
+        if not VAULT_ID.fullmatch(vault_id or ""):
             return None
         members = self._read_json(self._members_path(vault_id)) or {}
         member = members.get("members", {}).get(username)
@@ -1968,6 +2160,29 @@ def check_vault_blob(raw: bytes, vault_id: str, generation: int = None) -> int:
 #: for longer than this once it stops talking.
 KEEPALIVE_IDLE_SECONDS = 30
 
+#: Once a request has begun (5.4.0): how long its first line and headers may
+#: take in all, and how long a client may send nothing in the middle of it.
+HEADER_SECONDS = 15
+STALL_SECONDS = 30
+#: A body, and an answer, may take this long, plus one second for every
+#: MIN_BYTES_PER_SECOND that did move. So a large vault over a slow line gets
+#: the time it needs, and a client that only holds the connection does not.
+TRANSFER_SECONDS = 30
+MIN_BYTES_PER_SECOND = 4096
+#: How long a body nobody asked for is read away before the answer.
+UNREAD_BODY_SECONDS = 10
+#: The largest body of a call that needs no login (a sign-up is about 12 KB).
+OPEN_BODY_MAX = 64 * 1024
+
+#: Connections a listener has at once, in all and from one address
+#: (counted_address; this machine itself has only the first limit, as a
+#: reverse proxy here is everyone). More are closed at once. The sync port
+#: and the admin page count apart, so one cannot use up the other.
+MAX_CONNECTIONS = 512
+MAX_CONNECTIONS_PER_ADDRESS = 64
+ADMIN_MAX_CONNECTIONS = 64
+ADMIN_MAX_CONNECTIONS_PER_ADDRESS = 32
+
 #: At most this many connections are kept open between requests at once.
 #: Beyond it every answer says "Connection: close" and the connection ends
 #: after that one request, as before 5.1.7, so one client opening many
@@ -1993,7 +2208,92 @@ def accounts_of(sync) -> AccountStore:
     return found
 
 
-class Handler(BaseHTTPRequestHandler):
+class _TimedReader(io.RawIOBase):
+    """What a client sends, read against two clocks: ``allow`` says how long
+    the whole of the next part may take, and STALL_SECONDS how long it may
+    send nothing. A timeout ends the connection."""
+
+    def __init__(self, connection):
+        super().__init__()
+        self.connection = connection
+        self.allow(STALL_SECONDS)
+
+    def allow(self, seconds: float, rate: float = 0, stall: float = None) -> None:
+        """From now: ``seconds`` in all, and with ``rate`` one more for every
+        ``rate`` bytes that arrive."""
+        self.ends = time.monotonic() + seconds
+        self.rate = rate
+        self.stall = STALL_SECONDS if stall is None else stall
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        left = self.ends - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("timed out")
+        self.connection.settimeout(min(left, self.stall))
+        got = self.connection.recv_into(buffer)
+        if self.rate:
+            self.ends += got / self.rate
+        return got
+
+
+class TimedHandler(BaseHTTPRequestHandler):
+    """What the sync port and the admin page share: no part of a request or
+    of its answer can take for ever, and the log holds no line that a client
+    made up."""
+
+    idle_seconds = KEEPALIVE_IDLE_SECONDS
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()              # the socket stays open
+        self._reader = _TimedReader(self.connection)
+        self.rfile = io.BufferedReader(self._reader)
+
+    def handle_one_request(self):
+        # The wait for the first byte is the idle wait, and its end is not an
+        # error. From then on the headers are timed.
+        self._reader.allow(self.idle_seconds, stall=self.idle_seconds)
+        try:
+            begun = self.rfile.peek(1)
+        except OSError:
+            begun = b""
+        if not begun:
+            self.close_connection = True
+            return
+        self._reader.allow(HEADER_SECONDS)
+        super().handle_one_request()
+
+    def _read_timed(self, length: int) -> bytes:
+        """``length`` bytes of the body, or fewer when the client ended."""
+        self._reader.allow(TRANSFER_SECONDS, MIN_BYTES_PER_SECOND)
+        return self.rfile.read(length)
+
+    def _write_timed(self, body: bytes) -> None:
+        self.connection.settimeout(
+            TRANSFER_SECONDS + len(body) / MIN_BYTES_PER_SECOND)
+        self.wfile.write(body)
+
+    def flush_headers(self):
+        self.connection.settimeout(TRANSFER_SECONDS)
+        super().flush_headers()
+
+    def log_error(self, fmt, *args):
+        """As the access line: a refused request is quoted in it too."""
+        self.log_message("%s", (fmt % args)[:LOG_REQUEST_MAX]
+                         .replace('"', "\\x22"))
+
+    def log_request(self, code="-", size="-"):
+        """The standard access line, with the query string cut out."""
+        if isinstance(code, HTTPStatus):
+            code = code.value
+        self.log_message('"%s" %s %s', logged_request(self.requestline),
+                         str(code), str(size))
+
+
+class Handler(TimedHandler):
     server_version = "SecretSpaceSync/2"
 
     # HTTP/1.1 (5.1.7): a connection carries many requests, so a sync is one
@@ -2004,28 +2304,16 @@ class Handler(BaseHTTPRequestHandler):
     # from a client is honoured. An app that does not reuse connections
     # (5.0/5.1) works as before: it closes after each answer.
     protocol_version = "HTTP/1.1"
-    idle_seconds = KEEPALIVE_IDLE_SECONDS
 
     # -- keep-alive -----------------------------------------------------------
     def handle_one_request(self):
-        # The wait for a request line is the idle wait: bounded. Reading a
-        # body and writing the answer run without a timeout, as before.
         self._body_left = 0
         self._said_close = False
-        try:
-            self.connection.settimeout(self.idle_seconds)
-        except OSError:
-            self.close_connection = True
-            return
         super().handle_one_request()
 
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        try:
-            self.connection.settimeout(None)
-        except OSError:
-            self.close_connection = True
         if self.headers.get("Transfer-Encoding"):
             # Never sent by a SecretSpace app: no body length to go by, so
             # the connection cannot carry another request after this one.
@@ -2053,7 +2341,7 @@ class Handler(BaseHTTPRequestHandler):
     def _read_exact(self, length: int) -> bytes:
         """The request body (``length`` bytes); counted, so end_headers knows
         whether any of it is left unread."""
-        data = self.rfile.read(length)
+        data = self._read_timed(length)
         self._body_left = max(0, getattr(self, "_body_left", 0) - len(data))
         return data
 
@@ -2069,8 +2357,9 @@ class Handler(BaseHTTPRequestHandler):
             # one), or end the connection after this answer -- left in the
             # stream it would be taken for the next request.
             if left <= KEEPALIVE_DRAIN_BYTES:
+                self._reader.allow(UNREAD_BODY_SECONDS)
                 try:
-                    self._read_exact(left)
+                    self._body_left -= len(self.rfile.read(left))
                 except OSError:
                     pass
             if self._body_left:
@@ -2088,7 +2377,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            self._write_timed(body)
 
     def _error(self, status: int, message: str) -> None:
         self._send(status, {"error": message})
@@ -2106,25 +2395,12 @@ class Handler(BaseHTTPRequestHandler):
         Flushed per line: under systemd stderr is a pipe, and before Python
         3.9 a pipe is block-buffered, so the journal would lag behind.
         """
-        line = "%s - %s" % (self.address_string(), fmt % args)
+        line = "%s - %s" % (self.address_string(), log_safe(fmt % args))
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
         recent = getattr(self.server, "recent_log", None)
         if recent is not None:
             recent.append(utc_now() + " " + line)
-
-    def log_error(self, fmt, *args):
-        # An idle connection ending (KEEPALIVE_IDLE_SECONDS) is not an error.
-        if fmt.startswith("Request timed out"):
-            return
-        super().log_error(fmt, *args)
-
-    def log_request(self, code="-", size="-"):
-        """The standard access line, with the query string cut out."""
-        if isinstance(code, HTTPStatus):
-            code = code.value
-        line = re.sub(r"\?\S*", "", self.requestline, count=1)
-        self.log_message('"%s" %s %s', line, str(code), str(size))
 
     def _has_token(self) -> bool:
         """The server's token, the sign-up code until an admin sets one."""
@@ -2134,7 +2410,8 @@ class Handler(BaseHTTPRequestHandler):
             return False
         # Constant-time: a timing oracle on the token would let it be guessed
         # byte by byte by anyone who can reach the port.
-        return hmac.compare_digest(header[len(prefix):], self.server.token)
+        return hmac.compare_digest(header[len(prefix):].encode("utf-8"),
+                                   self.server.token.encode("utf-8"))
 
     def _refused(self) -> bool:
         """Answer an app that is too old (426), before anything else."""
@@ -2212,57 +2489,71 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- one blob -------------------------------------------------------------
     def _send_blob(self, store, name, tail):
-        meta = store.meta(name)
+        with _lock:                     # the blob its metadata is about
+            meta = store.meta(name)
+            if tail == "meta" or not store.exists(name):
+                blob = None
+            else:
+                try:
+                    blob = store.read(name)
+                except OSError as e:
+                    raise V2Error(500, "Could not read the stored vault: "
+                                       f"{e}") from None
         if tail == "meta":
             return self._send(200, meta)
-
-        if not store.exists(name):
+        if blob is None:
             # Not an error: it is how a client learns it is the first to push.
             return self._send(200, {**meta, "blob": None})
-        try:
-            blob = store.read(name)
-        except OSError as e:
-            return self._error(500, f"Could not read the stored vault: {e}")
         return self._send(200, {**meta, "blob": blob.decode("ascii")})
 
-    def _read_body(self):
-        """The request's JSON body, or (None, already answered)."""
+    def _read_body(self, limit: int = MAX_BODY) -> dict:
+        """The request's JSON body, or V2Error."""
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
-            self._error(400, "Bad Content-Length.")
-            return None
+            raise V2Error(400, "Bad Content-Length.") from None
         if length <= 0:
-            self._error(400, "Empty body.")
-            return None
-        if length > MAX_BODY:
-            self._error(413, "That is far larger than a vault.")
-            return None
+            raise V2Error(400, "Empty body.")
+        if length > limit:
+            raise V2Error(413, "That is far larger than a vault."
+                          if limit == MAX_BODY else
+                          "That is far larger than this call needs.")
+        # Outside the try: a client that is too slow gets no answer.
+        data = self._read_exact(length)
         try:
-            payload = json.loads(self._read_exact(length).decode("utf-8"))
+            payload = json.loads(data.decode("utf-8"))
         except Exception:
-            self._error(400, "Body must be JSON.")
-            return None
+            raise V2Error(400, "Body must be JSON.") from None
         if not isinstance(payload, dict):
-            self._error(400, "Body must be a JSON object.")
-            return None
+            raise V2Error(400, "Body must be a JSON object.")
         return payload
 
-    def _store_blob(self, store, name, check=None, stored=None):
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-        except ValueError:
-            return self._error(400, "Bad Content-Length.")
-        if length <= 0:
-            return self._error(400, "Empty body.")
-        if length > MAX_BODY:
-            return self._error(413, "That is far larger than a vault.")
+    def _change(self, token: str, username: str, act, vault=None):
+        """
+        Carry out a change and send its answer. The request was allowed when
+        it arrived, but its body may have come much later (a client can hold
+        it back), so everything it was allowed for is looked at again here,
+        in the same lock as the change itself: the session, and with
+        ``vault`` (still_member's arguments after the user) the place in the
+        vault. ``act()`` returns (status, payload), sent once the lock is
+        free, so a slow client keeps nobody waiting.
+        """
+        with _lock:
+            self.accounts.still_allowed(token, username)
+            if vault is not None:
+                self.accounts.still_member(username, *vault)
+            status, payload = act()
+        return self._send(status, payload)
 
+    def _upload(self, token, username, vault_id, address):
+        """PUT /v2/vaults/<id>: a new revision of the vault's blob."""
+        store, accounts = self.accounts.vaults, self.accounts
+        payload = self._read_body()
         try:
-            payload = json.loads(self._read_exact(length).decode("utf-8"))
             blob = payload["blob"].encode("ascii")
         except Exception:
-            return self._error(400, "Body must be JSON: {\"blob\": \"<base64>\"}")
+            raise V2Error(400, "Body must be JSON: {\"blob\": \"<base64>\"}"
+                          ) from None
 
         # A light sanity check. The server cannot validate a vault it cannot
         # decrypt, but it can refuse something that is plainly not one, so a
@@ -2270,60 +2561,57 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw = base64.b64decode(blob, validate=True)
         except Exception:
-            return self._error(400, "Blob is not valid base64.")
+            raise V2Error(400, "Blob is not valid base64.") from None
         if len(raw) < MIN_BLOB_BYTES:
-            return self._error(400, "Blob is too short to be a vault.")
-        if check is not None:
-            try:
-                check(raw)
-            except V2Error as e:
-                return self._error(e.status, str(e))
+            raise V2Error(400, "Blob is too short to be a vault.")
 
         # Optional, and absent from clients older than password-change
         # support; the store then keeps what it had.
-        generation = self.headers.get(HEADER_KEY_GENERATION)
-        if generation is None:
-            generation = self.headers.get(LEGACY_HEADER_KEY_GENERATION)
-        if generation is not None:
+        noted = self.headers.get(HEADER_KEY_GENERATION)
+        if noted is None:
+            noted = self.headers.get(LEGACY_HEADER_KEY_GENERATION)
+        if noted is not None:
             try:
-                generation = int(generation)
+                noted = int(noted)
             except ValueError:
-                generation = -1
-            if generation < 0:
-                return self._error(400, "The key generation header must be a "
-                                        "whole number, 0 or more.")
+                noted = -1
+            if noted < 0:
+                raise V2Error(400, "The key generation header must be a "
+                                   "whole number, 0 or more.")
         drop_history = "1" in (self.headers.get(HEADER_DROP_HISTORY),
                                self.headers.get(LEGACY_HEADER_DROP_HISTORY))
+        expected = self.headers.get("If-Match", "").strip().strip('"')
 
-        # One writer at a time: check-then-write has to be atomic, or two
-        # simultaneous pushes could both pass the revision check.
-        with _lock:
-            current = int(store.meta(name)["revision"])
-            expected = self.headers.get("If-Match", "").strip().strip('"')
-
+        def store_it():
+            # One writer at a time (_change holds the lock): check-then-write
+            # has to be atomic, or two simultaneous pushes could both pass
+            # the revision check -- and a copy under an old key the
+            # generation check.
+            blob_format = accounts.check_blob(
+                raw, vault_id, accounts.key_generation(vault_id))
+            current = int(store.meta(vault_id)["revision"])
             if not expected:
                 # Only a first push may omit If-Match. Requiring it thereafter
                 # is what stops a client that never read from clobbering.
                 if current != 0:
-                    return self._error(
-                        428, "Include If-Match with the revision you merged "
-                             "against.")
+                    raise V2Error(428, "Include If-Match with the revision "
+                                       "you merged against.")
             elif expected == "*":
                 pass                        # explicit "I mean to overwrite"
             elif expected != str(current):
-                return self._error(
-                    409, f"Vault has moved on: server is at revision "
-                         f"{current}, you merged against {expected}. "
-                         f"Pull and merge again.")
-
+                raise V2Error(409, f"Vault has moved on: server is at revision "
+                                   f"{current}, you merged against {expected}. "
+                                   "Pull and merge again.")
             try:
-                meta = store.write(name, blob, generation, drop_history)
+                meta = store.write(vault_id, blob, noted, drop_history)
             except OSError as e:
-                return self._error(500, f"Could not store the vault: {e}")
-
-        if stored is not None:
-            stored(meta)
-        return self._send(200, meta)
+                raise V2Error(500, f"Could not store the vault: {e}") from None
+            accounts.note_vault_format(vault_id, blob_format)
+            accounts.audit(vault_id, "upload", username, address,
+                           revision=meta["revision"])
+            return 200, meta
+        return self._change(token, username, store_it,
+                            (vault_id, ROLES_THAT_WRITE))
 
     # -- API v2: SecretSpace 3 accounts -------------------------------------
     def _is_v2(self) -> bool:
@@ -2358,6 +2646,26 @@ class Handler(BaseHTTPRequestHandler):
             self.accounts.audit(None, "address_paused", "", address)
         raise V2Error(429, TOO_MANY_FROM_ADDRESS)
 
+    def _open_try(self, call, failed: str, address: str) -> dict:
+        """A login or a recovery: counted against the address before anything
+        is read, off the count again when it was right, and logged as
+        ``failed`` when not -- for a pause once, not for every try in it."""
+        accounts = self.accounts
+        self._within(accounts.tries)
+        body = self._read_body(OPEN_BODY_MAX)
+        tried = body.get("username")
+        tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
+        try:
+            reply = call(body, address)
+        except V2Error as e:
+            if e.status == 429:             # the name's own pause
+                accounts.tries.give_back(address, 1 - PAUSED_TRY_COST)
+            if not e.repeated:
+                accounts.audit(None, failed, tried, address, status=e.status)
+            raise
+        accounts.tries.give_back(address)
+        return reply
+
     def _v2_route(self, method, parts):
         accounts = self.accounts
         route = (method, parts[0] if parts else "", len(parts))
@@ -2370,64 +2678,36 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, accounts.prelogin(parts[1]))
         address = self.client_address[0]
         if route == ("POST", "login", 1):
-            self._within(accounts.tries)
-            body = self._read_body()
-            if body is None:
-                return None
-            tried = body.get("username")
-            tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
-            try:
-                reply = accounts.login(body)
-            except V2Error as e:
-                if e.status == 429:         # the name's own pause
-                    accounts.tries.give_back(address)
-                accounts.audit(None, "login_failed", tried, address,
-                               status=e.status)
-                raise
-            accounts.tries.give_back(address)
+            reply = self._open_try(accounts.login, "login_failed", address)
             accounts.audit(None, "login", reply["username"], address)
             return self._send(200, reply)
         if route == ("GET", "recovery", 2):
             self._within(accounts.lookups)
             return self._send(200, accounts.recovery_copy(parts[1]))
         if route == ("POST", "recovery", 1):
-            self._within(accounts.tries)
-            body = self._read_body()
-            if body is None:
-                return None
-            tried = body.get("username")
-            tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
-            try:
-                done = accounts.recover(body)
-            except V2Error as e:
-                if e.status == 429:
-                    accounts.tries.give_back(address)
-                accounts.audit(None, "recovery_failed", tried, address,
-                               status=e.status)
-                raise
-            accounts.tries.give_back(address)
+            done = self._open_try(accounts.recover, "recovery_failed", address)
             accounts.audit(None, "account_recovered", done["username"], address)
             return self._send(200, done)
         if route == ("POST", "accounts", 1):
             self._within(accounts.tries)
-            # The sign-up code: the one an admin set, else the server's token
-            # (whoever was given it may make an account here).
-            signup = accounts.signup()
-            if signup is not None and not signup["open"]:
-                return self._error(403, "Sign-up is closed on this server. "
-                                        "Ask its admin for a sign-up code.")
-            if signup is not None:
-                given = self._bearer()
-                if not hmac.compare_digest(given.encode("utf-8"),
-                                           signup["code"].encode("utf-8")):
-                    return self._error(401, "Bad or missing sign-up code.")
-            elif not self._has_token():
-                return self._error(401, "Bad or missing sign-up code (the "
-                                        "server's token).")
-            body = self._read_body()
-            if body is None:
-                return None
-            made = accounts.create_account(body)
+
+            def may_sign_up():
+                # The sign-up code: the one an admin set, else the server's
+                # token (whoever was given it may make an account here).
+                signup = accounts.signup()
+                if signup is not None and not signup["open"]:
+                    raise V2Error(403, "Sign-up is closed on this server. "
+                                       "Ask its admin for a sign-up code.")
+                if signup is not None:
+                    if not hmac.compare_digest(self._bearer().encode("utf-8"),
+                                               signup["code"].encode("utf-8")):
+                        raise V2Error(401, "Bad or missing sign-up code.")
+                elif not self._has_token():
+                    raise V2Error(401, "Bad or missing sign-up code (the "
+                                       "server's token).")
+            may_sign_up()
+            made = accounts.create_account(self._read_body(OPEN_BODY_MAX),
+                                           may_sign_up)
             accounts.tries.give_back(address)
             accounts.audit(None, "account_created", made["username"], address)
             return self._send(201, made)
@@ -2451,48 +2731,39 @@ class Handler(BaseHTTPRequestHandler):
         if route == ("POST", "logout", 1):
             accounts.logout(token)
             return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "keyset":
+        if route == ("PUT", "me", 2) and parts[1] in (
+                "keyset", "signing-key", "pq-keys", "recovery-proof",
+                "recovery"):
             body = self._read_body()
-            if body is None:
-                return None
-            converted = accounts.change_keyset(username, body, keep_token=token)
-            accounts.audit(None, "account_converted" if converted
-                           else "password_changed", username, address)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "signing-key":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_signing_key(username, body)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "pq-keys":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_pq_keys(username, body)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "recovery-proof":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_recovery_proof(username, body)
-            return self._send(200, {})
-        if route == ("PUT", "me", 2) and parts[1] == "recovery":
-            body = self._read_body()
-            if body is None:
-                return None
-            accounts.set_recovery_copy(username, body)
-            accounts.audit(None, "recovery_phrase_changed", username, address)
-            return self._send(200, {})
+
+            def keyset():
+                converted = accounts.change_keyset(username, body,
+                                                   keep_token=token)
+                accounts.audit(None, "account_converted" if converted
+                               else "password_changed", username, address)
+
+            def recovery():
+                accounts.set_recovery_copy(username, body)
+                accounts.audit(None, "recovery_phrase_changed", username,
+                               address)
+            change = {
+                "keyset": keyset, "recovery": recovery,
+                "signing-key": lambda: accounts.set_signing_key(username, body),
+                "pq-keys": lambda: accounts.set_pq_keys(username, body),
+                "recovery-proof":
+                    lambda: accounts.set_recovery_proof(username, body),
+            }[parts[1]]
+            return self._change(token, username, lambda: (change(), (200, {}))[1])
         if route == ("GET", "accounts", 3) and parts[2] == "public-key":
             return self._send(200, accounts.public_keys(parts[1]))
         if route == ("POST", "vaults", 1):
             body = self._read_body()
-            if body is None:
-                return None
-            made = accounts.create_vault(username, body)
-            accounts.audit(made["id"], "vault_created", username, address)
-            return self._send(201, made)
+
+            def create():
+                made = accounts.create_vault(username, body)
+                accounts.audit(made["id"], "vault_created", username, address)
+                return 201, made
+            return self._change(token, username, create)
         if parts and parts[0] == "vaults" and len(parts) in (2, 3, 4):
             vault_id = parts[1]
             tail = parts[2] if len(parts) >= 3 else ""
@@ -2505,14 +2776,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, "No such vault.")
             if len(parts) == 4 and tail != "members":
                 return self._error(404, "No such endpoint.")
-            owners_only = self._v2_vault_owner_call(
+            call = self._v2_vault_call(
                 method, tail, len(parts), parts[3] if len(parts) == 4 else "",
-                username)
-            if owners_only is not None:
-                if role != "owner" and not owners_only["anyone"]:
+                vault_id, username, address)
+            if call is not None:
+                if role not in call["roles"]:
                     return self._error(403, "Only an owner of this vault can "
                                             "do that.")
-                return owners_only["run"](accounts, vault_id, username, address)
+                # What the body says about a key (a wrapped one, a name sealed
+                # under it) is about the one the vault has now.
+                generation = accounts.key_generation(vault_id) \
+                    if call["keyed"] else None
+                body = (self._read_body(),) if call["body"] else ()
+                return self._change(token, username,
+                                    lambda: call["run"](*body),
+                                    (vault_id, call["roles"], generation))
             if tail == "members" and method == "GET" and len(parts) == 3:
                 return self._send(200, accounts.members(vault_id, username))
             if method == "GET" and tail in ("", "meta") and len(parts) <= 3:
@@ -2521,106 +2799,96 @@ class Handler(BaseHTTPRequestHandler):
                 if role not in ROLES_THAT_WRITE:
                     return self._error(403, "You can read this vault but not "
                                             "change it.")
-                generation = accounts.key_generation(vault_id)
-                seen = {}
-
-                def check(raw):
-                    seen["format"] = accounts.check_blob(raw, vault_id,
-                                                         generation)
-
-                def stored(meta):
-                    accounts.note_vault_format(vault_id, seen.get("format", 0))
-                    accounts.audit(vault_id, "upload", username, address,
-                                   revision=meta["revision"])
-                return self._store_blob(accounts.vaults, vault_id,
-                                        check=check, stored=stored)
+                return self._upload(token, username, vault_id, address)
         return self._error(404, "No such endpoint.")
 
-    def _v2_vault_owner_call(self, method, tail, count, member, username):
+    def _v2_vault_call(self, method, tail, count, member, vault_id, actor,
+                       address):
         """
         The calls about a vault itself rather than what is in it -- its
         name, its members, its key, its log, deleting it. Returns None for
-        anything else, or {"run": the call, "anyone": may a member who is
-        not an owner make it}.
+        anything else, or {"run": the call, which returns (status, payload),
+        "roles": who may make it, "body": whether it takes the request's
+        body, "keyed": whether that body is about the vault's present key}.
         """
-        def body_then(action):
-            def run(accounts, vault_id, actor, address):
-                body = self._read_body()
-                if body is None:
-                    return None
-                return action(accounts, vault_id, actor, address, body)
-            return run
+        accounts = self.accounts
+        owner = ("owner",)
 
-        def rename(accounts, vault_id, actor, address, body):
+        def rename(body):
             view = accounts.rename_vault(actor, vault_id, body)
             accounts.audit(vault_id, "vault_renamed", actor, address)
-            return self._send(200, view)
+            return 200, view
 
-        def delete(accounts, vault_id, actor, address):
+        def delete():
             # Logged first: the line then leaves with the vault's folder.
             accounts.audit(vault_id, "vault_deleted", actor, address)
             accounts.delete_vault(actor, vault_id)
-            return self._send(200, {})
+            return 200, {}
 
-        def put_member(accounts, vault_id, actor, address, body):
+        def put_member(body):
             done = accounts.put_member(actor, vault_id, member, body)
             accounts.audit(vault_id,
                            "member_added" if done["added"] else "member_role",
                            actor, address, member=done["username"],
                            role=done["role"])
-            return self._send(200, done)
+            return 200, done
 
-        def leave(accounts, vault_id, actor, address):
+        def leave():
             accounts.leave_vault(actor, vault_id)
             accounts.audit(vault_id, "member_left", actor, address)
-            return self._send(200, {})
+            return 200, {}
 
-        def rotate(accounts, vault_id, actor, address, body):
+        def rotate(body):
             view = accounts.rotate(actor, vault_id, body)
             accounts.audit(vault_id, "key_changed", actor, address,
                            generation=view["key_generation"],
                            removed=list(body.get("remove") or []))
-            return self._send(200, view)
+            return 200, view
 
-        def log(accounts, vault_id, actor, address):
-            return self._send(200, accounts.audit_lines(vault_id))
+        def key_sig(body):
+            accounts.set_key_sig(actor, vault_id, body)
+            return 200, {}
 
-        if (method, tail, count) == ("PUT", "name", 3):
-            return {"run": body_then(rename), "anyone": False}
-        if (method, tail, count) == ("DELETE", "", 2):
-            return {"run": delete, "anyone": False}
-        if (method, tail, count) == ("PUT", "members", 4):
-            return {"run": body_then(put_member), "anyone": False}
-        if (method, tail, count) == ("DELETE", "members", 4):
+        def key_sig_pq(body):
+            accounts.set_key_sig_pq(actor, vault_id, body)
+            return 200, {}
+
+        def refuse(status, message):
+            def run():
+                raise V2Error(status, message)
+            return run
+
+        def call(run, roles, body=False, keyed=False):
+            return {"run": run, "roles": roles, "body": body, "keyed": keyed}
+
+        what = (method, tail, count)
+        if what == ("PUT", "name", 3):
+            return call(rename, owner, body=True, keyed=True)
+        if what == ("DELETE", "", 2):
+            return call(delete, owner)
+        if what == ("PUT", "members", 4):
+            return call(put_member, owner, body=True, keyed=True)
+        if what == ("DELETE", "members", 4):
             # Only yourself; an owner removes others by changing the key.
-            if member != username:
-                return {"run": lambda *a: self._error(
+            if member != actor:
+                return call(refuse(
                     400, "Remove a member by changing the vault's key "
                          "(rotate), so they cannot read what is written "
-                         "afterwards."), "anyone": False}
-            return {"run": leave, "anyone": True}
-        if (method, tail, count) == ("POST", "rotate", 3):
-            return {"run": body_then(rotate), "anyone": False}
-        def key_sig(accounts, vault_id, actor, address, body):
-            accounts.set_key_sig(actor, vault_id, body)
-            return self._send(200, {})
-
-        def key_sig_pq(accounts, vault_id, actor, address, body):
-            accounts.set_key_sig_pq(actor, vault_id, body)
-            return self._send(200, {})
-
-        if (method, tail, count) == ("GET", "log", 3):
-            return {"run": log, "anyone": False}
-        if (method, tail, count) == ("PUT", "key-sig", 3):
-            return {"run": body_then(key_sig), "anyone": True}
+                         "afterwards."), owner)
+            return call(leave, ROLES)
+        if what == ("POST", "rotate", 3):
+            return call(rotate, owner, body=True)   # checks the key itself
+        if what == ("GET", "log", 3):
+            return call(lambda: (200, accounts.audit_lines(vault_id)), owner)
+        if what == ("PUT", "key-sig", 3):
+            return call(key_sig, ROLES, body=True, keyed=True)
         # Any member may call it; set_key_sig_pq lets only the key's signer.
-        if (method, tail, count) == ("POST", "key-sig-pq", 3):
-            return {"run": body_then(key_sig_pq), "anyone": True}
+        if what == ("POST", "key-sig-pq", 3):
+            return call(key_sig_pq, ROLES, body=True, keyed=True)
         if tail in ("name", "rotate", "log", "key-sig", "key-sig-pq") \
                 or method == "DELETE" \
                 or (tail == "members" and (count == 4 or method != "GET")):
-            return {"run": lambda *a: self._error(404, "No such endpoint."),
-                    "anyone": True}
+            return call(refuse(404, "No such endpoint."), ROLES)
         return None
 
 
@@ -2670,6 +2938,10 @@ ADMIN_SESSION_SECONDS = 8 * 3600
 ADMIN_MAX_FAILURES = 5
 ADMIN_FAILURE_WINDOW = 15 * 60
 ADMIN_BACKOFF_SECONDS = 30
+
+#: Addresses, and names, whose failed logins are counted at once; the ones
+#: quiet for longest make room.
+ADMIN_MAX_COUNTED = 10000
 
 ADMIN_COOKIE = "__Host-ssadmin"
 #: The login form's own token (there is no session yet to hold one).
@@ -2870,19 +3142,22 @@ def admin_moved_message(host_header: str, admin_port) -> str:
 # -- web admins --------------------------------------------------------------
 def hash_admin_password(password: str, salt: bytes = None) -> dict:
     salt = salt or os.urandom(16)
-    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
-                            n=ADMIN_SCRYPT["n"], r=ADMIN_SCRYPT["r"],
-                            p=ADMIN_SCRYPT["p"], maxmem=_ADMIN_MAXMEM, dklen=32)
+    with _admin_scrypt_slots:
+        digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                                n=ADMIN_SCRYPT["n"], r=ADMIN_SCRYPT["r"],
+                                p=ADMIN_SCRYPT["p"], maxmem=_ADMIN_MAXMEM,
+                                dklen=32)
     return {"salt": _b64(salt), "hash": _b64(digest), **ADMIN_SCRYPT}
 
 
 def admin_password_matches(password: str, stored) -> bool:
     try:
-        digest = hashlib.scrypt(password.encode("utf-8"),
-                                salt=base64.b64decode(stored["salt"]),
-                                n=int(stored["n"]), r=int(stored["r"]),
-                                p=int(stored["p"]), maxmem=_ADMIN_MAXMEM,
-                                dklen=32)
+        with _admin_scrypt_slots:
+            digest = hashlib.scrypt(password.encode("utf-8"),
+                                    salt=base64.b64decode(stored["salt"]),
+                                    n=int(stored["n"]), r=int(stored["r"]),
+                                    p=int(stored["p"]), maxmem=_ADMIN_MAXMEM,
+                                    dklen=32)
         return hmac.compare_digest(digest, base64.b64decode(stored["hash"]))
     except Exception:
         return False
@@ -2902,7 +3177,9 @@ def admin_password_problem(password, again=None) -> str:
 
 
 _admin_file_lock = threading.Lock()
-_dummy_admin_hash = []
+#: What the password of a name that is no admin is checked against: nothing
+#: has this hash, and checking takes as long as for a real one.
+_NO_ADMIN = {"salt": _b64(bytes(16)), "hash": _b64(bytes(32)), **ADMIN_SCRYPT}
 
 
 class AdminUsers:
@@ -2927,12 +3204,10 @@ class AdminUsers:
 
     def _save(self, admins: dict) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        # Made readable by its owner only (mkstemp). No chmod afterwards: root
+        # runs this too (the setup), in a folder the service may write.
         write_atomic(self.path, json.dumps({"admins": admins}, indent=2,
                                            sort_keys=True).encode("utf-8"))
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
 
     def names(self) -> list:
         return sorted(self._load(), key=str.lower)
@@ -2982,10 +3257,8 @@ class AdminUsers:
         not exist, so the answer's timing does not tell which names do."""
         record = self._load().get(name) if isinstance(name, str) else None
         stored = record.get("scrypt") if record else None
-        if not _dummy_admin_hash:
-            _dummy_admin_hash.append(hash_admin_password("\0" * 16))
         ok = admin_password_matches(password if isinstance(password, str)
-                                    else "", stored or _dummy_admin_hash[0])
+                                    else "", stored or _NO_ADMIN)
         return ok and stored is not None
 
 
@@ -3147,47 +3420,84 @@ class AdminSessions:
 class AdminLimiter:
     """Failed logins (and failed password re-asks) per address and per
     name: ADMIN_MAX_FAILURES in ADMIN_FAILURE_WINDOW, then a wait that
-    doubles with each further failure."""
+    doubles with each further failure. A try is counted before its password
+    is checked (take), so tries at the same time do not all pass."""
+
+    #: The newest failures remembered of one address or name: after so many
+    #: the wait is as long as the window.
+    MOST = ADMIN_MAX_FAILURES + 8
 
     def __init__(self, clock=time.time):
         self.clock = clock
-        self._failures = {}
+        # ("address" or "name", which) -> [times]
+        self._failures = collections.OrderedDict()
+        self._announced = {}            # the same -> the pause last logged
         self._lock = threading.Lock()
 
     @staticmethod
     def _keys(address, name):
-        keys = [("address", str(address))]
+        keys = [("address", counted_address(address))]
         if name:
             keys.append(("name", str(name).lower()))
         return keys
 
+    def _waiting(self, keys, now) -> list:
+        """[(seconds left, key, its newest failure)] of the keys that must
+        wait. Changes nothing: anyone can ask."""
+        found = []
+        for key in keys:
+            recent = [t for t in self._failures.get(key, ())
+                      if now - t < ADMIN_FAILURE_WINDOW]
+            if len(recent) >= ADMIN_MAX_FAILURES:
+                pause = min(ADMIN_FAILURE_WINDOW, ADMIN_BACKOFF_SECONDS *
+                            2 ** (len(recent) - ADMIN_MAX_FAILURES))
+                left = recent[-1] + pause - now
+                if left > 0:
+                    found.append((int(left) + 1, key, recent[-1]))
+        return found
+
     def wait(self, address, name="") -> int:
         """Seconds until another try is allowed (0: now)."""
-        now = self.clock()
-        longest = 0
         with self._lock:
-            for key in self._keys(address, name):
-                recent = [t for t in self._failures.get(key, [])
-                          if now - t < ADMIN_FAILURE_WINDOW]
-                self._failures[key] = recent
-                if len(recent) >= ADMIN_MAX_FAILURES:
-                    pause = min(ADMIN_FAILURE_WINDOW, ADMIN_BACKOFF_SECONDS *
-                                2 ** (len(recent) - ADMIN_MAX_FAILURES))
-                    left = recent[-1] + pause - now
-                    if left > 0:
-                        longest = max(longest, int(left) + 1)
-        return longest
+            return max([left for left, _, _ in self._waiting(
+                self._keys(address, name), self.clock())], default=0)
+
+    def _count(self, keys, now) -> None:
+        for key in keys:
+            recent = [t for t in self._failures.pop(key, ())
+                      if now - t < ADMIN_FAILURE_WINDOW]
+            self._failures[key] = [*recent, now][-self.MOST:]
+            self._announced.pop(key, None)
+        while len(self._failures) > ADMIN_MAX_COUNTED:
+            self._announced.pop(self._failures.popitem(last=False)[0], None)
+
+    def take(self, address, name="") -> tuple:
+        """One try, counted now: (0, False), or (the seconds to wait, whether
+        this is the first refusal of that pause: one line in the log)."""
+        now = self.clock()
+        keys = self._keys(address, name)
+        with self._lock:
+            waiting = self._waiting(keys, now)
+            if not waiting:
+                self._count(keys, now)
+                return 0, False
+            first = False
+            for _, key, since in waiting:
+                if self._announced.get(key) != since:
+                    self._announced[key] = since
+                    first = True
+            return max(left for left, _, _ in waiting), first
 
     def failed(self, address, name="") -> None:
-        now = self.clock()
+        """A failure, counted without asking whether it was allowed."""
         with self._lock:
-            for key in self._keys(address, name):
-                self._failures.setdefault(key, []).append(now)
+            self._count(self._keys(address, name), self.clock())
 
     def cleared(self, address, name="") -> None:
         with self._lock:
             for key in self._keys(address, name):
                 self._failures.pop(key, None)
+                self._announced.pop(key, None)
 
 
 # -- the helper, seen from the server --------------------------------------------
@@ -4231,7 +4541,7 @@ class AdminState:
         return (found or "").strip() if values else env_setting(os.environ, name)
 
 
-class AdminHandler(BaseHTTPRequestHandler):
+class AdminHandler(TimedHandler):
     """The admin web page. Every request: the network gate first; every
     page but the login needs a session; every POST needs the Origin of
     this page and the session's CSRF token."""
@@ -4257,18 +4567,12 @@ class AdminHandler(BaseHTTPRequestHandler):
         return self._logged_address() or "-"
 
     def log_message(self, fmt, *args):
-        line = "admin %s - %s" % (self.address_string(), fmt % args)
+        line = "admin %s - %s" % (self.address_string(), log_safe(fmt % args))
         sys.stderr.write(line + "\n")
         sys.stderr.flush()
         recent = getattr(self.state.sync, "recent_log", None)
         if recent is not None:
             recent.append(utc_now() + " " + line)
-
-    def log_request(self, code="-", size="-"):
-        if isinstance(code, HTTPStatus):
-            code = code.value
-        line = re.sub(r"\?\S*", "", self.requestline, count=1)
-        self.log_message('"%s" %s %s', line, str(code), str(size))
 
     def _respond(self, status: int, body: bytes, content_type: str,
                  headers=()) -> None:
@@ -4288,7 +4592,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            self._write_timed(body)
 
     def _text(self, status: int, text: str) -> None:
         self._respond(status, text.encode("utf-8"), "text/plain; charset=utf-8")
@@ -4350,7 +4654,7 @@ class AdminHandler(BaseHTTPRequestHandler):
                 not 0 <= length <= ADMIN_FORM_MAX:
             return None
         try:
-            text = self.rfile.read(length).decode("utf-8")
+            text = self._read_timed(length).decode("utf-8")
             fields = urllib.parse.parse_qs(text, keep_blank_values=True,
                                            max_num_fields=50)
         except (ValueError, UnicodeDecodeError):
@@ -4469,14 +4773,13 @@ class AdminHandler(BaseHTTPRequestHandler):
         """The admin's password, asked again before a root action or a
         change of who is admin. "" when it is right, else why not."""
         name = session["name"]
-        wait = self.state.limiter.wait(self.address, name)
+        wait, _ = self.state.limiter.take(self.address, name)
         if wait:
             return (f"Too many wrong passwords: wait {wait} s, then try "
                     "again. Nothing was done.")
         if self.state.accounts.admin_users.verify(name, password):
             self.state.limiter.cleared(self.address, name)
             return ""
-        self.state.limiter.failed(self.address, name)
         self._audit(session, "admin_reask_failed")
         return "That is not your admin password. Nothing was done."
 
@@ -4610,16 +4913,20 @@ class AdminHandler(BaseHTTPRequestHandler):
                 expected.encode("utf-8")):
             return self._text(403, "Refused: the login form's security token "
                                    "does not match. Reload the page.")
+        # A name no admin can have is a wrong one, and is neither kept nor
+        # worth a hash; the try counts for its address all the same.
         name = str(form.get("name", "")).strip()
-        shown = name if VALID_ADMIN.fullmatch(name) else "?"
-        wait = self.state.limiter.wait(self.address, name)
+        name = name if VALID_ADMIN.fullmatch(name) else ""
+        shown = name or "?"
+        wait, first = self.state.limiter.take(self.address, name)
         if wait:
-            self.state.accounts.audit(None, "admin_login_paused", shown,
-                                      self.address)
+            if first:
+                self.state.accounts.audit(None, "admin_login_paused", shown,
+                                          self.address)
             return self._login_page(f"Too many failed logins: wait {wait} s, "
                                     "then try again.", 429)
-        if not self.state.accounts.admin_users.verify(name, form.get("password", "")):
-            self.state.limiter.failed(self.address, name)
+        if not name or not self.state.accounts.admin_users.verify(
+                name, form.get("password", "")):
             self.state.accounts.audit(None, "admin_login_failed", shown,
                                       self.address)
             return self._login_page("Wrong name or password.", 401)
@@ -5100,7 +5407,7 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def _post_delete_vault(self, session, form, path):
         vault_id = str(form.get("vault", ""))
-        if not VAULT_ID.match(vault_id) or form.get("confirm", "") != vault_id[:8]:
+        if not VAULT_ID.fullmatch(vault_id) or form.get("confirm", "") != vault_id[:8]:
             return self._done(session, "Type the vault's short id to delete "
                                        "it. Nothing was deleted.",
                               "/admin/vaults", True)
@@ -5807,6 +6114,12 @@ def admin_password_command(name: str) -> str:
 def make_admin_server(sync, host: str, state: AdminState) -> "SyncServer":
     """The admin page's listener beside ``sync``, with its certificate."""
     httpd = SyncServer((host, state.port), AdminHandler)
+    httpd.max_connections = ADMIN_MAX_CONNECTIONS
+    httpd.max_per_address = ADMIN_MAX_CONNECTIONS_PER_ADDRESS
+    # Before TLS: who is not on these networks costs no handshake and no
+    # thread. (AdminHandler._gate asks again, for every request.)
+    httpd.serves = lambda address: admin_address_allowed(address,
+                                                         state.networks)
     httpd.admin = state
     httpd.ssl_context = sync.ssl_context
     httpd.tls_cert = getattr(sync, "tls_cert", None)
@@ -6037,8 +6350,20 @@ class SyncServer(ThreadingHTTPServer):
     #: What the logs keep (resolve_log).
     log_addresses = "full"
     log_days = 0
+    #: How many connections are answered at once (MAX_CONNECTIONS), and
+    #: whether an address is served at all (None: every one is).
+    max_connections = MAX_CONNECTIONS
+    max_per_address = MAX_CONNECTIONS_PER_ADDRESS
+    serves = None
+    #: Connections the system keeps waiting while others are accepted.
+    request_queue_size = 128
 
     def __init__(self, *args, **kwargs):
+        self._held = collections.Counter()  # counted_address -> connections
+        self._held_lock = threading.Lock()
+        # One line in the log per address and minute about connections that
+        # were closed unanswered.
+        self._refusals = NameLimit(1, 1)
         super().__init__(*args, **kwargs)
         self.started_at = utc_now()
         self.started = time.time()
@@ -6054,6 +6379,60 @@ class SyncServer(ThreadingHTTPServer):
         sys.stderr.write(f"Error while answering {address}:\n"
                          f"{traceback.format_exc()}")
         sys.stderr.flush()
+
+    # -- who gets a connection ------------------------------------------------
+    def get_request(self):
+        try:
+            return super().get_request()
+        except OSError as e:
+            if e.errno in (errno.EMFILE, errno.ENFILE):
+                time.sleep(0.1)         # out of files: do not spin
+            raise
+
+    def _let_in(self, address) -> str:
+        """Count a new connection of ``address``, or say why not."""
+        if self.serves is not None and not self.serves(address):
+            return "it is not on the admin page's networks (admin_networks)"
+        key, ip = counted_address(address), _ip(address)
+        with self._held_lock:
+            if sum(self._held.values()) >= self.max_connections:
+                return "too many connections are open"
+            if self._held[key] >= self.max_per_address and \
+                    not (ip is not None and ip.is_loopback):
+                return "too many connections from this address are open"
+            self._held[key] += 1
+        return ""
+
+    def _let_out(self, address) -> None:
+        key = counted_address(address)
+        with self._held_lock:
+            self._held[key] -= 1
+            if self._held[key] <= 0:
+                del self._held[key]
+
+    def process_request(self, request, client_address):
+        """In the thread that accepts connections: nothing here may wait."""
+        why = self._let_in(client_address[0])
+        if not why:
+            try:
+                return super().process_request(request, client_address)
+            except RuntimeError as e:       # no thread to be had
+                self._let_out(client_address[0])
+                why = str(e)
+        try:
+            request.close()
+        except OSError:
+            pass
+        if self._refusals.take(counted_address(client_address[0])):
+            shown = logged_address(client_address[0], self.log_addresses) or "-"
+            sys.stderr.write(f"Closed a connection from {shown}: {why}.\n")
+            sys.stderr.flush()
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._let_out(client_address[0])
 
     def finish_request(self, request, client_address):
         with self._open_lock:
@@ -6103,13 +6482,17 @@ class SyncServer(ThreadingHTTPServer):
         except OSError:
             pass
         try:
-            request.settimeout(self.DRAIN_SECONDS)
             left = self.DRAIN_BYTES
-            while left > 0:
+            ends = time.monotonic() + self.DRAIN_SECONDS
+            while left > 0 and time.monotonic() < ends:
+                request.settimeout(self.DRAIN_SECONDS)
                 chunk = request.recv(min(65536, left))
                 if not chunk:
                     break
                 left -= len(chunk)
+                # A client still sending in earnest is read to its end.
+                ends = min(ends + len(chunk) / MIN_BYTES_PER_SECOND,
+                           time.monotonic() + UNREAD_BODY_SECONDS)
         except (OSError, ValueError):
             pass
         try:

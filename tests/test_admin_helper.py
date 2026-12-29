@@ -12,6 +12,7 @@ what would have run.
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -362,7 +363,7 @@ def release(version="9.0.0", digest=None, url_prefix=None):
     return fetch
 
 
-def test_windows_update_checks_the_hash_then_runs_the_installer(tmp_path):
+def test_windows_update_checks_the_hash_then_runs_the_installer(tmp_path, security):
     launched, system = [], FakeSystem()
     done, message = secretspace_setup.update_windows(
         system, str(tmp_path), fetch=release(), launch=launched.append,
@@ -370,11 +371,13 @@ def test_windows_update_checks_the_hash_then_runs_the_installer(tmp_path):
     assert done and "Installing SecretSpace Server 9.0.0" in message
     [argv] = launched
     assert argv[1:] == ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
-    assert os.path.dirname(argv[0]) == str(tmp_path / "admin-update")
+    folder = os.path.dirname(argv[0])
+    assert os.path.dirname(folder) == str(tmp_path)
+    assert re.fullmatch(r"update-[0-9a-f]{32}", os.path.basename(folder))
     with open(argv[0], "rb") as f:
         assert f.read() == INSTALLER_BYTES
-    [acl] = system.ran("icacls")
-    assert "/inheritance:r" in acl and "S-1-5-19" not in acl   # not the server
+    # Rights of its own, and none for the server (LOCAL SERVICE).
+    assert security.rights(folder) == (None, "own")
 
 
 def test_windows_update_refuses_a_wrong_hash(tmp_path):
@@ -605,12 +608,9 @@ def test_file_helper_without_the_helper(tmp_path):
     assert os.listdir(requests) == []                 # its request taken back
 
 
-def test_the_folders_let_the_server_write_requests_and_read_replies(tmp_path):
-    system = FakeSystem()
-    secretspace_setup.helper_folders(system, str(tmp_path))
-    [requests] = system.ran(secretspace_server.HELPER_REQUESTS)
-    [replies] = system.ran(secretspace_server.HELPER_REPLIES)
-    for acl in (requests, replies):
-        assert "/inheritance:r" in acl and "*S-1-5-18:(OI)(CI)F" in acl
-    assert "*S-1-5-19:(OI)(CI)M" in requests
-    assert "*S-1-5-19:(OI)(CI)RX" in replies
+def test_the_folders_let_the_server_write_requests_and_read_replies(tmp_path, security):
+    secretspace_setup.helper_folders(FakeSystem(), str(tmp_path))
+    assert security.rights(tmp_path / secretspace_server.HELPER_REQUESTS) == (
+        secretspace_setup.MODIFIES, "own")
+    assert security.rights(tmp_path / secretspace_server.HELPER_REPLIES) == (
+        secretspace_setup.READS, "own")

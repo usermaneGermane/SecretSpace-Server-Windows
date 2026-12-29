@@ -106,6 +106,11 @@ def logins_path(server):
     return os.path.join(server.store.root, "_v2", "logins.log")
 
 
+def attempts_path(server):
+    """Failed tries have a log of their own since 5.4.0."""
+    return os.path.join(server.store.root, "_v2", "attempts.log")
+
+
 def state(server, vault_id, *names):
     """Every file of a vault (except its log) and of the named accounts."""
     out = {}
@@ -1013,14 +1018,14 @@ def test_the_logins_log_records_sign_up_and_login(server, alice):
 def test_a_failed_login_is_recorded_with_its_status(server, alice):
     status, _, _ = login(server, alice, login_key=os.urandom(32))
     assert status == 401
-    last = file_lines(logins_path(server))[-1]
+    last = file_lines(attempts_path(server))[-1]
     assert last["event"] == "login_failed" and last["by"] == "alice"
     assert last["status"] == 401
 
 
 def test_a_failed_login_for_a_name_with_no_account_is_recorded_under_that_name(server):
     login(server, Account("nobody"))
-    last = file_lines(logins_path(server))[-1]
+    last = file_lines(attempts_path(server))[-1]
     assert (last["event"], last["by"], last["status"]) == ("login_failed", "nobody", 401)
 
 
@@ -1029,7 +1034,7 @@ def test_a_failed_login_for_an_invalid_name_is_recorded_as_a_question_mark(serve
     status, _, _ = server.request("POST", "/v2/login", {
         "username": name, "login_key": b64(os.urandom(32))}, token=None)
     assert status == 400
-    last = file_lines(logins_path(server))[-1]
+    last = file_lines(attempts_path(server))[-1]
     assert (last["event"], last["by"], last["status"]) == ("login_failed", "?", 400)
 
 

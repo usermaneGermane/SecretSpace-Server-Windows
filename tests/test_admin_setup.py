@@ -486,7 +486,7 @@ def test_task_arguments():
     assert "--admin-port" not in plain and "--admin-networks" not in plain
 
 
-def test_windows_setup_installs_the_helper_task_as_system(tmp_path):
+def test_windows_setup_installs_the_helper_task_as_system(tmp_path, security):
     out, system = run_setup(tmp_path, argv=["setup", "--host", "0.0.0.0",
                                             "--port", "8787"],
                             platform="windows")
@@ -497,9 +497,10 @@ def test_windows_setup_installs_the_helper_task_as_system(tmp_path):
     assert "--config-dir" in helper
     assert "Start-ScheduledTask -TaskName 'SecretSpace Admin Helper'" in helper
     assert "Admin helper: the task runs" in out
-    for folder in ("admin-requests", "admin-replies"):
+    for folder, service in (("admin-requests", secretspace_setup.MODIFIES),
+                            ("admin-replies", secretspace_setup.READS)):
         assert (tmp_path / folder).is_dir()
-        assert system.ran("icacls " + str(tmp_path / folder))
+        assert security.rights(tmp_path / folder) == (service, "own")
 
 
 def test_the_helper_task_runs_the_setup_program_never_the_server():

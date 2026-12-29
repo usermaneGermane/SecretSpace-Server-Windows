@@ -569,7 +569,7 @@ def test_windows_this_machine_only_needs_no_rule(tmp_path):
     assert system.ran("Remove-NetFirewallRule")
 
 
-def test_windows_token_is_locked_down_and_shown_once(tmp_path):
+def test_windows_token_is_locked_down_and_shown_once(tmp_path, security):
     out, system = win_setup(tmp_path, answers=["", "", ""])
     token = (tmp_path / "token").read_text().strip()
     assert token in out
@@ -577,7 +577,10 @@ def test_windows_token_is_locked_down_and_shown_once(tmp_path):
     assert "/inheritance:r" in acl and "*S-1-5-19:R" in acl
     # The store, logs and backups are writable by the service account, and
     # so is the admin helper's request folder.
-    assert len(system.ran("*S-1-5-19:(OI)(CI)M")) == 4
+    for folder in ("store", "logs", "backups", "admin-requests"):
+        assert security.rights(tmp_path / folder) == (
+            secretspace_setup.MODIFIES, "own")
+    assert security.rights(tmp_path) == (secretspace_setup.READS, "own")
 
 
 def test_windows_rerunning_setup_replaces_the_task(tmp_path):

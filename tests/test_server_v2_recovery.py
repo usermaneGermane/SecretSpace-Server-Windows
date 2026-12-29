@@ -54,11 +54,15 @@ def write_record(server, data, name="alice"):
 
 
 def logins_text(server):
-    try:
-        return read_bytes(os.path.join(server.store.root, "_v2",
-                                       "logins.log")).decode("utf-8")
-    except FileNotFoundError:
-        return ""
+    """Both logs: what succeeded, and (since 5.4.0) what failed."""
+    said = ""
+    for name in ("logins.log", "attempts.log"):
+        try:
+            said += read_bytes(os.path.join(server.store.root, "_v2",
+                                            name)).decode("utf-8")
+        except FileNotFoundError:
+            pass
+    return said
 
 
 def log_lines(server, event):

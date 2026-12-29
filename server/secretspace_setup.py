@@ -82,6 +82,7 @@ import json
 import time
 import shutil
 import socket
+import stat
 import struct
 import getpass
 import hashlib
@@ -438,13 +439,32 @@ def choose_allow(ask, say, current):
 
 
 def _own_file(path):
-    """Give the file to the service user, where there is one (Linux)."""
+    """
+    Give the file (or folder) to the service user, where there is one
+    (Linux). Never through a link: root runs this in folders the service may
+    write, and a link put there would hand it a file of the system. The same
+    goes for a second name (hard link) of one.
+    """
     try:
         import pwd
         entry = pwd.getpwnam(SERVICE_USER)
     except (ImportError, KeyError):
         return False
-    os.chown(path, entry.pw_uid, entry.pw_gid)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                     os.O_CLOEXEC)
+    except OSError as e:
+        sys.exit(f"{path} is not a file of the server's own ({e.strerror}): "
+                 "its owner was not changed. Look at what it is.")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) and not (
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+            sys.exit(f"{path} is not a plain file with one name: its owner "
+                     "was not changed. Look at what it is.")
+        os.fchown(fd, entry.pw_uid, entry.pw_gid)
+    finally:
+        os.close(fd)
     return True
 
 
@@ -681,12 +701,395 @@ def firewall_windows(run, host, port, addresses, allow=(), admin_port=0):
             f"{(result.stderr if result else '').strip()}")
 
 
-def windows_folders(run, config_dir):
+# ---------------------------------------------------------------------------
+# Windows: who may touch %ProgramData%\\SecretSpace Server
+# ---------------------------------------------------------------------------
+# Every user of the PC may create files and folders in %ProgramData%, and
+# what is created there hands that right on. So without rights of its own the
+# server's folder takes files from anyone (a login nobody made, a web admin
+# nobody added), and someone can make the folder before the server is
+# installed and stay its owner. The setup therefore gives it an owner and
+# rights that come from nowhere else, at every install and upgrade:
+# SYSTEM and administrators everything, the server (LOCAL SERVICE) reading,
+# and changing only what is in WRITABLE. Nobody else anything.
+
+#: The folders the server writes in.
+WRITABLE = ("store", "logs", "backups", secretspace_server.HELPER_REQUESTS)
+#: Rights of LOCAL SERVICE, as in an SDDL string.
+READS, MODIFIES = "0x1200a9", "0x1301bf"
+#: Owners whose files are taken as the server's: SYSTEM, the Administrators
+#: group and TrustedInstaller (and whoever runs the setup, and each user in
+#: the Administrators group: a certificate they copied in stays in use).
+TRUSTED_OWNERS = {
+    "S-1-5-18", "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
+LOCAL_SERVICE = "S-1-5-19"
+#: Files that decide who gets in or what is run. One that another user made
+#: is not used: it is renamed, and the setup makes its own.
+DECIDING = ("sync.env", "token", "server.key", "server.crt",
+            os.path.join("store", secretspace_server.V2_DIR,
+                         secretspace_server.ADMIN_WEB_FILE),
+            os.path.join("store", secretspace_server.V2_DIR,
+                         secretspace_server.SIGNUP_FILE))
+
+
+class WindowsSecurity:
+    """Owner and access rights of files and folders. Everything goes by a
+    handle on the thing itself, never through a link (a junction or a
+    symbolic link), and one item at a time: nothing is passed on to what a
+    folder holds by Windows itself, which could leave the folder that way."""
+
+    #: The owner everything gets: the Administrators group.
+    owner_sid = "BA"
+    #: More access rules, each as (SID, rights); only the tests use it.
+    extra = ()
+
+    def __init__(self):
+        self._dlls = self._admins = None
+
+    def _load(self):
+        if self._dlls is None:
+            import ctypes
+            from ctypes import wintypes as w
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            a = ctypes.WinDLL("advapi32", use_last_error=True)
+            pointer = ctypes.c_void_p
+            k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, pointer,
+                                      w.DWORD, w.DWORD, w.HANDLE]
+            k.CreateFileW.restype = w.HANDLE
+            k.CloseHandle.argtypes = [w.HANDLE]
+            k.GetCurrentProcess.restype = w.HANDLE
+            k.LocalFree.argtypes = [pointer]
+            a.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+                w.LPCWSTR, w.DWORD, ctypes.POINTER(pointer), pointer]
+            a.SetKernelObjectSecurity.argtypes = [w.HANDLE, w.DWORD, pointer]
+            a.GetKernelObjectSecurity.argtypes = [
+                w.HANDLE, w.DWORD, pointer, w.DWORD, ctypes.POINTER(w.DWORD)]
+            a.GetSecurityDescriptorOwner.argtypes = [
+                pointer, ctypes.POINTER(pointer), ctypes.POINTER(w.BOOL)]
+            a.ConvertSidToStringSidW.argtypes = [pointer,
+                                                 ctypes.POINTER(pointer)]
+            a.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD,
+                                           ctypes.POINTER(w.HANDLE)]
+            a.GetTokenInformation.argtypes = [
+                w.HANDLE, ctypes.c_int, pointer, w.DWORD,
+                ctypes.POINTER(w.DWORD)]
+            a.LookupPrivilegeValueW.argtypes = [w.LPCWSTR, w.LPCWSTR, pointer]
+            a.AdjustTokenPrivileges.argtypes = [
+                w.HANDLE, w.BOOL, pointer, w.DWORD, pointer, pointer]
+            self._dlls = ctypes, w, k, a
+            self._enable_privileges()
+        return self._dlls
+
+    def _enable_privileges(self):
+        """An administrator may change the owner and rights of anything, also
+        where its rules say otherwise; these privileges turn that on."""
+        ctypes, w, k, a = self._dlls
+        token = w.HANDLE()
+        # TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES
+        if not a.OpenProcessToken(k.GetCurrentProcess(), 0x28,
+                                  ctypes.byref(token)):
+            return
+        for name in ("SeRestorePrivilege", "SeTakeOwnershipPrivilege",
+                     "SeBackupPrivilege"):
+            luid = (w.DWORD * 2)()
+            if a.LookupPrivilegeValueW(None, name, luid):
+                wanted = (w.DWORD * 4)(1, luid[0], luid[1], 2)   # 2: enabled
+                a.AdjustTokenPrivileges(token, False, wanted, 0, None, None)
+        k.CloseHandle(token)
+
+    def _sid_text(self, sid) -> str:
+        ctypes, _, k, a = self._dlls
+        text = ctypes.c_void_p()
+        if not a.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return ctypes.wstring_at(text)
+        finally:
+            k.LocalFree(text)
+
+    def me(self) -> str:
+        """The SID of the user this runs as."""
+        ctypes, w, k, a = self._load()
+        token, size = w.HANDLE(), w.DWORD()
+        if not a.OpenProcessToken(k.GetCurrentProcess(), 0x8,
+                                  ctypes.byref(token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            a.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+            data = ctypes.create_string_buffer(size.value)
+            if not a.GetTokenInformation(token, 1, data, size,
+                                         ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return self._sid_text(ctypes.cast(
+                data, ctypes.POINTER(ctypes.c_void_p))[0])
+        finally:
+            k.CloseHandle(token)
+
+    def admins(self) -> set:
+        """The SIDs of who is in this PC's Administrators group."""
+        if self._admins is not None:
+            return self._admins
+        ctypes, w, k, a = self._load()
+        self._admins = set()
+        group = ctypes.create_unicode_buffer(256)
+        domain = ctypes.create_unicode_buffer(256)
+        kind, use = w.DWORD(256), w.DWORD()
+        size = w.DWORD(256)
+        # The group's name differs by language; its SID, S-1-5-32-544, not.
+        sid = (ctypes.c_ubyte * 16)(1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0,
+                                    0x20, 2, 0, 0)
+        if not a.LookupAccountSidW(
+                None, ctypes.byref(sid), group, ctypes.byref(size), domain,
+                ctypes.byref(kind), ctypes.byref(use)):
+            return self._admins
+        net = ctypes.WinDLL("netapi32")
+        net.NetApiBufferFree.argtypes = [ctypes.c_void_p]
+        found, read, total = ctypes.c_void_p(), w.DWORD(), w.DWORD()
+        # Level 0: only the SIDs. -1: all of them at once.
+        if net.NetLocalGroupGetMembers(
+                None, group, 0, ctypes.byref(found), w.DWORD(0xFFFFFFFF),
+                ctypes.byref(read), ctypes.byref(total), None) == 0:
+            try:
+                sids = ctypes.cast(found, ctypes.POINTER(ctypes.c_void_p))
+                self._admins = {self._sid_text(sids[n])
+                                for n in range(read.value)}
+            finally:
+                net.NetApiBufferFree(found)
+        return self._admins
+
+    def _open(self, path, access):
+        ctypes, w, k, _ = self._load()
+        # OPEN_EXISTING; BACKUP_SEMANTICS (folders, and the privileges above)
+        # and OPEN_REPARSE_POINT (a link itself, not where it leads).
+        handle = k.CreateFileW(os.path.abspath(path), access, 7, None, 3,
+                               0x02000000 | 0x00200000, None)
+        if handle in (None, w.HANDLE(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    def owner(self, path) -> str:
+        """The SID of the owner, "" when it cannot be told."""
+        try:
+            ctypes, w, k, a = self._load()
+            handle = self._open(path, 0x20000)          # READ_CONTROL
+        except OSError:
+            return ""
+        try:
+            size = w.DWORD()
+            a.GetKernelObjectSecurity(handle, 1, None, 0, ctypes.byref(size))
+            data = ctypes.create_string_buffer(max(size.value, 1))
+            sid, defaulted = ctypes.c_void_p(), w.BOOL()
+            if not a.GetKernelObjectSecurity(handle, 1, data, size,
+                                             ctypes.byref(size)) or \
+                    not a.GetSecurityDescriptorOwner(
+                        data, ctypes.byref(sid), ctypes.byref(defaulted)):
+                return ""
+            return self._sid_text(sid)
+        except OSError:
+            return ""
+        finally:
+            k.CloseHandle(handle)
+
+    @staticmethod
+    def is_link(path) -> bool:
+        """A junction or a symbolic link (or anything else that makes Windows
+        look elsewhere)."""
+        try:
+            return bool(getattr(os.lstat(path), "st_file_attributes", 0) &
+                        0x400)
+        except OSError:
+            return False
+
+    def rules(self, service, kind) -> str:
+        """The security descriptor, as SDDL. ``service``: what LOCAL SERVICE
+        may (READS, MODIFIES, None: nothing). ``kind``: "own" for a folder
+        with rights of its own, "dir" and "file" for what inherits them."""
+        flags = {"own": "OICI", "dir": "OICIID", "file": "ID"}[kind]
+        who = [("SY", "FA"), ("BA", "FA"),
+               *([("LS", service)] if service else []), *self.extra]
+        return (f"O:{self.owner_sid}D:{'PAI' if kind == 'own' else 'ARAI'}" +
+                "".join(f"(A;{flags};{rights};;;{sid})" for sid, rights in who))
+
+    def apply(self, path, service, kind="own") -> None:
+        """Owner and rights of one file or folder, replacing all it had.
+        OSError when it is a link or cannot be changed."""
+        ctypes, _, k, a = self._load()
+        descriptor = ctypes.c_void_p()
+        if not a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                self.rules(service, kind), 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            # READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES
+            handle = self._open(path, 0xE0080)
+            try:
+                if self.is_link(path):
+                    raise OSError(f"{path} is a link")
+                # OWNER_ and DACL_SECURITY_INFORMATION
+                if not a.SetKernelObjectSecurity(handle, 5, descriptor):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                k.CloseHandle(handle)
+        finally:
+            k.LocalFree(descriptor)
+
+
+#: The tests put a stand-in here: nothing they do changes real rights.
+windows_security = WindowsSecurity()
+
+
+def _trusted_owner(path, also=()) -> bool:
+    owner = windows_security.owner(path)
+    return bool(owner) and (owner in TRUSTED_OWNERS or owner in also or
+                            owner == windows_security.me() or
+                            owner in windows_security.admins())
+
+
+def _remove_any(path) -> None:
+    """Delete a file, a folder with all in it, or a link (only itself)."""
+    if windows_security.is_link(path):
+        try:
+            os.rmdir(path)                      # a junction, a folder link
+        except OSError:
+            os.unlink(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+def protect_tree(path, service, note, stamp, inside="") -> None:
+    """
+    Owner and rights for the folder ``path`` and all it holds, the folder
+    first: from then on nobody else can add to it, so what is found in it
+    cannot be swapped. ``inside``: where in the server's folder this is.
+    ``note(text)`` is told what was found that another user made.
+    """
+    windows_security.apply(path, service, "own" if not inside or
+                           inside in WRITABLE else "dir")
+    for name in os.listdir(path):
+        item, where = os.path.join(path, name), os.path.join(inside, name)
+        trusted = _trusted_owner(item, {LOCAL_SERVICE})
+        if windows_security.is_link(item):
+            if _trusted_owner(item):    # the server itself makes none
+                note(f"{where} is a link: the rights of what it leads to "
+                     "were not changed.")
+            else:
+                _remove_any(item)
+                note(f"Removed {where}, a link that another user made.")
+            continue
+        if not trusted:
+            parts = where.split(os.sep)
+            if parts[0] == secretspace_server.HELPER_REQUESTS and inside or \
+                    parts[:3] == ["store", secretspace_server.V2_DIR,
+                                  "sessions"] and len(parts) > 3:
+                _remove_any(item)
+                note(f"Removed {where}, which another user made.")
+                continue
+            if where in DECIDING:
+                item += f".untrusted-{stamp}"
+                os.replace(os.path.join(path, name), item)
+                note(f"{where} was made by another user and is not used: "
+                     f"renamed to {os.path.basename(item)}.")
+            else:
+                note(f"{where} was made by another user; it was kept.")
+        if os.path.isdir(item):
+            protect_tree(item, MODIFIES if where in WRITABLE else service,
+                         note, stamp, where)
+        else:
+            windows_security.apply(item, service, "file")
+
+
+def windows_config_dir(run, say, args) -> bool:
+    """
+    Windows, before anything in the server's folder is read: take over an
+    install from before the rename, then make sure the folder is the
+    administrators' and that nobody else can write in it. A folder that
+    another user made is not used for a first install (it is moved aside);
+    with ``--installed``, which the installer gives when the server was
+    installed before, it holds the vaults and is taken back instead.
+    True when a folder was refused: there may be no settings to keep.
+    """
+    path, installed = args.config_dir, args.installed
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    notes = []
+
+    def note(text):
+        notes.append(text)
+        say(text)
+
+    def move_aside():
+        target = f"{path}.untrusted-{stamp}"
+        if windows_security.is_link(path):
+            _remove_any(path)
+            note(f"{path} was a link that another user made: removed.")
+        else:
+            os.rename(path, target)
+            note(f"{path} was made by another user of this PC, not by this "
+                 f"setup: moved to {target} and not used.")
+
+    moved = False
+    legacy = legacy_config_dir("windows")
+    has_legacy = args.default_dir and os.path.isdir(legacy)
+    if has_legacy and not installed and (windows_security.is_link(legacy) or
+                                         not _trusted_owner(legacy)):
+        has_legacy, moved = False, True
+        note(f"{legacy} was made by another user of this PC: not used.")
+    if os.path.lexists(path) and not _trusted_owner(path):
+        if not installed or has_legacy:
+            move_aside()
+            moved = not has_legacy
+        elif windows_security.is_link(path):
+            sys.exit(f"{path} is a link that another user of this PC made. "
+                     "The server was not started. Move what it leads to into "
+                     "a real folder of that name, as administrator, then run "
+                     "the installer again.")
+        else:
+            note(f"{path} belonged to another user of this PC. It is the "
+                 "administrators' now; to be safe, replace the token and the "
+                 "certificate, and look at the web admins and accounts.")
+    if has_legacy:
+        migrate_windows(run, say, legacy, path)
+    real = path
+    if windows_security.is_link(path):
+        real = os.path.realpath(path)   # an administrator put it elsewhere
+        note(f"{path} is a link to {real}, which is protected instead.")
+    elif not os.path.isdir(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.mkdir(path)                  # fails if someone just made it
+    try:
+        protect_tree(real, READS, note, stamp)
+        # What an update by the admin page before 5.4.0 left.
+        if os.path.lexists(os.path.join(real, UPDATE_DIR)):
+            _remove_any(os.path.join(real, UPDATE_DIR))
+    except OSError as e:
+        sys.exit(f"Could not protect {path}: {e}. The server was not "
+                 "started, as other users of this PC could change its files.")
+    windows_folders(real)
+    if notes:                           # an upgrade runs in a hidden window
+        try:
+            with open(os.path.join(real, "logs", "setup.log"), "a",
+                      encoding="utf-8") as f:
+                f.writelines(f"{secretspace_server.utc_now()} {text}\n"
+                             for text in notes)
+        except OSError:
+            pass
+    return moved
+
+
+def _own_folder(path, service) -> None:
+    """The folder with rights of its own, made when missing."""
+    if windows_security.is_link(path) and not _trusted_owner(path):
+        _remove_any(path)
+    os.makedirs(path, exist_ok=True)
+    if not windows_security.is_link(path):      # an administrator's link
+        windows_security.apply(path, service)
+
+
+def windows_folders(config_dir):
     """The store, log and backup folders, writable by LOCAL SERVICE."""
     for sub in ("store", "logs", "backups"):
-        path = os.path.join(config_dir, sub)
-        os.makedirs(path, exist_ok=True)
-        run(["icacls", path, "/grant", f"{SID_LOCAL_SERVICE}:(OI)(CI)M"])
+        _own_folder(os.path.join(config_dir, sub), MODIFIES)
 
 
 # ---------------------------------------------------------------------------
@@ -716,8 +1119,15 @@ def cmd_setup(args, ask=input, say=print, run=_run):
     windows = args.platform == "windows"
     env_path = os.path.join(args.config_dir, "sync.env")
     token_path = os.path.join(args.config_dir, "token")
-    if windows and args.default_dir:
-        migrate_windows(run, say, legacy_config_dir("windows"), args.config_dir)
+    # Before anything in the folder is believed. (Not when the admin helper
+    # runs this for a change of the settings: the server is running.)
+    if windows and not args.defer_restart and \
+            windows_config_dir(run, say, args) and args.keep and \
+            not os.path.exists(env_path):
+        # An upgrade of a server that never was: nobody is there to answer
+        # questions, so what a silent first install uses.
+        args.host = args.host or ALL_NETWORKS
+        args.port = args.port or DEFAULT_PORT
     current = read_settings(env_path)
     addresses = list_addresses(run, args.platform)
     keep = args.keep and "HOST" in current and "PORT" in current
@@ -774,7 +1184,7 @@ def cmd_setup(args, ask=input, say=print, run=_run):
             say(f"Show it with: sudo cat {token_path}")
 
     if windows:
-        windows_folders(run, args.config_dir)
+        windows_folders(args.config_dir)
         say(firewall_windows(run, host, port, addresses, allow,
                              admin_port_of(current)))
         program, prefix = server_command()
@@ -921,6 +1331,10 @@ RestartSec=5
 # The admin web page listens on 443 by default (the ADMIN_PORT setting):
 # this lets the service account bind a port below 1024, and nothing else.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# Files and connections open at once: more than the server's own limits on
+# connections (MAX_CONNECTIONS) can use up.
+LimitNOFILE=4096
 
 # The service reads one token and writes one directory; nothing else on the
 # filesystem needs to be reachable from it.
@@ -1314,22 +1728,25 @@ def cmd_tls(args, ask=input, say=print, run=_run):
     os.makedirs(args.config_dir, exist_ok=True)
     cert = os.path.join(args.config_dir, CERT_FILE)
     key = os.path.join(args.config_dir, KEY_FILE)
-    # Made beside the old pair and swapped in only once both exist, so a
-    # failure leaves the server's working certificate alone.
-    new_cert, new_key = cert + ".new", key + ".new"
-    problem = make_certificate(run, new_cert, new_key, ips, names)
-    if problem:
-        for leftover in (new_cert, new_key):
-            try:
-                os.remove(leftover)
-            except OSError:
-                pass
-        sys.exit(problem)
-    protect_key(run, new_key, args.platform)
-    if args.platform != "windows":
-        os.chmod(new_cert, 0o644)
-    os.replace(new_key, key)
-    os.replace(new_cert, cert)
+    # Made in a new folder beside the old pair and swapped in only once both
+    # exist, so a failure leaves the server's working certificate alone, and
+    # the key is never written into a file that was there before.
+    work = os.path.join(args.config_dir, ".tls-" + secrets.token_hex(16))
+    # (On Windows no mode: 0o700 would there give rights that the moved files
+    # keep. The folder inherits the protected ones.)
+    os.mkdir(work, *([0o700] if args.platform != "windows" else []))
+    new_cert, new_key = (os.path.join(work, n) for n in (CERT_FILE, KEY_FILE))
+    try:
+        problem = make_certificate(run, new_cert, new_key, ips, names)
+        if problem:
+            sys.exit(problem)
+        protect_key(run, new_key, args.platform)
+        if args.platform != "windows":
+            os.chmod(new_cert, 0o644)
+        os.replace(new_key, key)
+        os.replace(new_cert, cert)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     write_atomic(env_path, render_env(host, port, allow or [], tls=(cert, key),
                                       admin=admin_of(settings)).encode())
     if args.platform != "windows":
@@ -1365,8 +1782,17 @@ def store_dir(args):
 
 
 def admin_users(args):
-    return secretspace_server.AdminUsers(
-        os.path.join(store_dir(args), secretspace_server.V2_DIR))
+    store = store_dir(args)
+    v2 = os.path.join(store, secretspace_server.V2_DIR)
+    if args.platform != "windows":
+        # The service may write in the store: a link it put there would make
+        # root write somewhere else. One that root made (the store on another
+        # disk) is fine.
+        for path in (store, v2):
+            if os.path.islink(path) and os.lstat(path).st_uid != 0:
+                sys.exit(f"{path} is a link that root did not make. Nothing "
+                         "changed: look at where it leads.")
+    return secretspace_server.AdminUsers(v2)
 
 
 def _hand_to_service(path, platform, say):
@@ -1619,7 +2045,9 @@ def cmd_log(args, ask=input, say=print, run=_run):
 # ---------------------------------------------------------------------------
 HELPER_SERVICE = "secretspace-admin-helper"
 HELPER_TASK_NAME = "SecretSpace Admin Helper"
-#: Windows: where an update's installer is downloaded (SYSTEM only).
+#: Windows: an update's installer goes into a new folder with this name and a
+#: random part (update_folder). Before 5.4.0 it was always UPDATE_DIR.
+UPDATE_PREFIX = "update-"
 UPDATE_DIR = "admin-update"
 INSTALLER = "SecretSpace-Server-Installer.exe"
 SUMS = "SHA256SUMS.txt"
@@ -1684,6 +2112,26 @@ def update_linux(run):
                   "this page in a minute.")
 
 
+def update_folder(config_dir):
+    """
+    A new folder that only SYSTEM and administrators may open, for one
+    update: it did not exist before, so nobody can have prepared it. Those
+    of earlier updates go.
+    """
+    for name in os.listdir(config_dir):
+        if name == UPDATE_DIR or name.startswith(UPDATE_PREFIX):
+            try:
+                _remove_any(os.path.join(config_dir, name))
+            except OSError:
+                pass                    # an installer still running
+    folder = os.path.join(config_dir, UPDATE_PREFIX + secrets.token_hex(16))
+    os.mkdir(folder)
+    windows_security.apply(folder, None)
+    if os.listdir(folder):              # put there before the rights were set
+        raise OSError(f"{folder} is not empty")
+    return folder
+
+
 def update_windows(run, config_dir, fetch=_fetch, launch=_launch_detached,
                    current=None):
     """
@@ -1725,12 +2173,14 @@ def update_windows(run, config_dir, fetch=_fetch, launch=_launch_detached,
     if hashlib.sha256(data).hexdigest() != expected:
         return False, (f"The downloaded {INSTALLER} does not match its "
                        f"SHA-256 in {SUMS}: nothing was installed.")
-    folder = os.path.join(config_dir, UPDATE_DIR)
-    os.makedirs(folder, exist_ok=True)
-    run(["icacls", folder, "/inheritance:r", "/grant:r",
-         f"{SID_SYSTEM}:(OI)(CI)F", f"{SID_ADMINS}:(OI)(CI)F"])
-    path = os.path.join(folder, f"SecretSpace-Server-Installer-{version}.exe")
-    write_atomic(path, data)
+    try:
+        folder = update_folder(config_dir)
+        path = os.path.join(folder,
+                            f"SecretSpace-Server-Installer-{version}.exe")
+        write_atomic(path, data)
+    except OSError as e:
+        return False, ("There is no safe place for the installer: "
+                       f"{e}. Nothing was installed.")
     launch([path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
     return True, (f"Installing SecretSpace Server {version} now; the server "
                   "restarts by itself. Reload this page in a minute.")
@@ -1932,11 +2382,8 @@ def helper_folders(run, config_dir):
     administrators) and the reply folder (the server may read)."""
     requests = os.path.join(config_dir, secretspace_server.HELPER_REQUESTS)
     replies = os.path.join(config_dir, secretspace_server.HELPER_REPLIES)
-    for path, service in ((requests, "M"), (replies, "RX")):
-        os.makedirs(path, exist_ok=True)
-        run(["icacls", path, "/inheritance:r", "/grant:r",
-             f"{SID_SYSTEM}:(OI)(CI)F", f"{SID_ADMINS}:(OI)(CI)F",
-             f"{SID_LOCAL_SERVICE}:(OI)(CI){service}"])
+    for path, service in ((requests, MODIFIES), (replies, READS)):
+        _own_folder(path, service)
     return requests, replies
 
 
@@ -2157,6 +2604,9 @@ def parse_args(argv):
     setup.add_argument("--keep", action="store_true",
                        help="reuse the saved address and port without "
                             "asking (an upgrade)")
+    # The installer gives this when the server was installed here before.
+    setup.add_argument("--installed", action="store_true",
+                       help=argparse.SUPPRESS)
     setup.add_argument("--allow-from", action="append", metavar="ADDRESS",
                        help="also let this address or network through the "
                             "firewall, e.g. a PC on another network; "
@@ -2222,7 +2672,8 @@ def parse_args(argv):
                         allow_from=None, yes=False, dry_run=False, undo=False,
                         root="", action=None, admin_action=None, name=None,
                         store=None, password_stdin=False, add_name=None,
-                        socket=None, addresses=None, days=None)
+                        socket=None, addresses=None, days=None,
+                        installed=False)
     args = parser.parse_args(argv)
     args.default_dir = args.config_dir is None
     if args.config_dir is None:
