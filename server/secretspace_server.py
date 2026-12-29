@@ -34,6 +34,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import sys
 import json
 import hmac
@@ -122,13 +123,12 @@ HEADER_DROP_HISTORY = "X-SecretSpace-Drop-History"
 HEADER_CLIENT = "X-SecretSpace-Client"
 
 #: The oldest app of each kind this server works with, told to everyone by
-#: /health and refused below it. SecretSpace 5.0 is post-quantum only: every
-#: app writes hybrid wrapped keys with ML-DSA signatures, so nothing older
-#: than 5.0.0 is served. (An app older than HEADER_CLIENT -- Windows 4.7.0 /
-#: Linux 2.6.0 -- sends no version and cannot be refused this way; the
-#: post-quantum checks below refuse what it writes instead.)
-MIN_CLIENT = {"windows": "5.0.0", "linux": "5.0.0", "android": "5.0.0",
-              "ios": "5.0.0"}
+#: /health and refused below it. From 6.0 a login carries a signature for
+#: this server, which no older app makes. (An app older than HEADER_CLIENT --
+#: Windows 4.7.0 / Linux 2.6.0 -- sends no version and cannot be refused this
+#: way; its login has no signature and is refused for that.)
+MIN_CLIENT = {"windows": "6.0.0", "linux": "6.0.0", "android": "6.0.0",
+              "ios": "6.0.0"}
 
 _CLIENT = re.compile(r"([a-z]{1,16})/(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
 
@@ -313,6 +313,363 @@ class Store:
                 os.remove(os.path.join(history, stale))
         except OSError:
             pass
+
+
+# ===========================================================================
+# Ed25519, verifying only (6.0.0)
+# ===========================================================================
+#
+# RFC 8032 in plain Python, because the standard library has no signatures
+# and this server needs no package. Everything here is public (a public key, a
+# message, a signature), so it does not matter that its time depends on
+# them. It never signs: no private key is ever on a server.
+
+_ED_P = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = -121665 * pow(121666, _ED_P - 2, _ED_P) % _ED_P
+_ED_D2 = 2 * _ED_D % _ED_P
+_ED_ROOT = pow(2, (_ED_P - 1) // 4, _ED_P)      # a square root of -1
+_ED_BASE = bytes([0x58]) + bytes([0x66]) * 31
+
+
+def _ed_point(raw: bytes):
+    """The point 32 bytes stand for, as (X, Y, Z, T), or None: not on the
+    curve, or not written in the one way it should be."""
+    y = int.from_bytes(raw, "little")
+    sign, y = y >> 255, y & (2 ** 255 - 1)
+    if len(raw) != 32 or y >= _ED_P:
+        return None
+    u, v = (y * y - 1) % _ED_P, (_ED_D * y * y + 1) % _ED_P
+    x = u * pow(v, 3, _ED_P) * pow(u * pow(v, 7, _ED_P), (_ED_P - 5) // 8,
+                                   _ED_P) % _ED_P
+    if (v * x * x - u) % _ED_P:
+        x = x * _ED_ROOT % _ED_P
+        if (v * x * x - u) % _ED_P:
+            return None
+    if not x and sign:
+        return None
+    if x & 1 != sign:
+        x = _ED_P - x
+    return x, y, 1, x * y % _ED_P
+
+
+def _ed_double(point):
+    x, y, z, _ = point
+    a, b = x * x, y * y
+    h = a + b
+    e = h - (x + y) ** 2
+    g = a - b
+    f = 2 * z * z + g
+    return e * f % _ED_P, g * h % _ED_P, f * g % _ED_P, e * h % _ED_P
+
+
+def _ed_ready(point):
+    """A point as _ed_add takes its second one."""
+    x, y, z, t = point
+    return (y - x) % _ED_P, (y + x) % _ED_P, _ED_D2 * t % _ED_P, 2 * z
+
+
+def _ed_add(point, ready, minus=False):
+    x, y, z, t = point
+    less, more, t2, z2 = ready
+    if minus:
+        less, more, t2 = more, less, -t2
+    a, b, c, d = (y - x) * less, (y + x) * more, t * t2, z * z2
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return e * f % _ED_P, g * h % _ED_P, f * g % _ED_P, e * h % _ED_P
+
+
+def _ed_multiples(point, width: int) -> list:
+    """1, 3, 5 ... times the point, ready to add."""
+    twice, found = _ed_ready(_ed_double(point)), [point]
+    for _ in range(2 ** (width - 2) - 1):
+        found.append(_ed_add(found[-1], twice))
+    return [_ed_ready(p) for p in found]
+
+
+def _ed_digits(number: int, width: int) -> list:
+    """``number`` in few odd digits, of both signs, lowest first (wNAF)."""
+    digits = []
+    while number:
+        digit = 0
+        if number & 1:
+            digit = number & (2 ** width - 1)
+            if digit >= 2 ** (width - 1):
+                digit -= 2 ** width
+            number -= digit
+        digits.append(digit)
+        number >>= 1
+    return digits
+
+
+_ED_BASES = _ed_multiples(_ed_point(_ED_BASE), 8)
+
+
+def ed25519_key_ok(public: bytes) -> bool:
+    """Is this a public key a signature can mean something for? Not one of
+    the few points that some signature fits whatever was signed."""
+    point = _ed_point(public)
+    if point is None:
+        return False
+    for _ in range(3):
+        point = _ed_double(point)
+    return bool(point[0] % _ED_P)
+
+
+def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
+    """Is ``signature`` one of ``message`` by the key ``public``? Strict: one
+    way only to write each value, and no cofactor, as OpenSSL does it."""
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    point = _ed_point(public)
+    if s >= _ED_L or point is None:
+        return False
+    k = int.from_bytes(hashlib.sha512(signature[:32] + public + message)
+                       .digest(), "little") % _ED_L
+    # s * base - k * point, both at once.
+    points = _ed_multiples(point, 5)
+    of_base, of_point = _ed_digits(s, 8), _ed_digits(k, 5)
+    size = max(len(of_base), len(of_point))
+    of_base += [0] * (size - len(of_base))
+    of_point += [0] * (size - len(of_point))
+    total = (0, 1, 1, 0)
+    for b, p in zip(reversed(of_base), reversed(of_point)):
+        total = _ed_double(total)
+        if b:
+            total = _ed_add(total, _ED_BASES[abs(b) >> 1], b < 0)
+        if p:
+            total = _ed_add(total, points[abs(p) >> 1], p > 0)
+    x, y, z, _ = total
+    z = pow(z, _ED_P - 2, _ED_P)
+    x, y = x * z % _ED_P, y * z % _ED_P
+    return (y | (x & 1) << 255).to_bytes(32, "little") == signature[:32]
+
+
+# ===========================================================================
+# A login that is good for this server only (6.0.0, DESIGN-SEC-6.0.md)
+# ===========================================================================
+#
+# With the Login Key, a login carries a signature over a one-time number of
+# this server and over the server the app is really connected to: the
+# certificate it sees and the address it uses. Sent on to another server, it
+# opens nothing. The same goes for what replaces a login: a new password and
+# a recovery are signed by the account's own signing key.
+
+#: How long a one-time number is good for, and how many used ones are
+#: remembered (each cost its sender a right login).
+CHALLENGE_SECONDS = 120
+MAX_USED_CHALLENGES = 50000
+
+_CERTIFICATE = re.compile(r"-|[0-9a-f]{64}")
+#: scheme://host:port in one way of writing only: lower case, the port always
+#: there, IPv6 in [ ], no path.
+_ORIGIN = re.compile(r"(https?)://(\[[0-9a-z:.%_~-]{2,100}\]|[0-9a-z._~-]{1,253})"
+                     r":([1-9][0-9]{0,4})")
+#: The most addresses SECRETSPACE_PUBLIC_URLS may hold.
+PUBLIC_URLS_MAX = 16
+
+
+def signed_message(what: str, username: str, nonce: str, certificate: str,
+                   origin: str, extra: str) -> bytes:
+    """What an app signs for ``what``: "login", "login key" or "recover"."""
+    return "\n".join((f"SecretSpace 6 {what}", username, nonce, certificate,
+                      origin, extra)).encode("utf-8")
+
+
+def _same_origin(origin: str) -> str:
+    """An origin for comparing: an IPv6 address in its shortest form."""
+    found = _ORIGIN.fullmatch(origin)
+    if found and found.group(2).startswith("["):
+        try:
+            host = ipaddress.IPv6Address(found.group(2)[1:-1])
+        except ValueError:
+            return origin
+        return f"{found.group(1)}://[{host}]:{found.group(3)}"
+    return origin
+
+
+def check_public_urls(text) -> list:
+    """The public_urls setting (a comma list) as origins, or ValueError.
+    The port may be left out (443, or 80 for http)."""
+    found = []
+    for part in str(text or "").replace(" ", ",").split(","):
+        if not part:
+            continue
+        url = part.lower()
+        url = url[:-1] if url.endswith("/") else url
+        if re.fullmatch(r"https?://(\[[^\]]*\]|[^:\[\]]*)", url):
+            url += ":443" if url.startswith("https:") else ":80"
+        origin = _ORIGIN.fullmatch(url)
+        if not origin or int(origin.group(3)) > 65535 or \
+                (origin.group(2)[0] == "[" and _ip(origin.group(2)[1:-1])
+                 is None):
+            raise ValueError(f"{part!r} is not an address of a server: use "
+                             "https://name or https://name:port, with nothing "
+                             "after it.")
+        url = _same_origin(url)
+        if url not in found:
+            found.append(url)
+    if len(found) > PUBLIC_URLS_MAX:
+        raise ValueError(f"That is more than {PUBLIC_URLS_MAX} addresses.")
+    return found
+
+
+#: What this server is to an app: the SHA-256 of its certificate ("" without
+#: HTTPS) and the addresses its admin entered (check_public_urls).
+Identity = collections.namedtuple("Identity", "certificate public_urls")
+PLAIN_HTTP = Identity("", ())
+
+
+def loaded_certificate(context: ssl.SSLContext) -> bytes:
+    """The certificate a server with this ``context`` shows, as DER. Asked
+    the way an app would, by a handshake in memory: a file can hold a whole
+    chain, or another certificate by now."""
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.check_hostname, client.verify_mode = False, ssl.CERT_NONE
+    client.set_ciphers("ALL:@SECLEVEL=0")       # it only looks
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    here = context.wrap_bio(to_server, to_client, server_side=True)
+    app = client.wrap_bio(to_client, to_server)
+    for _ in range(10):
+        for side in (app, here):
+            try:
+                side.do_handshake()
+            except ssl.SSLWantReadError:
+                continue
+            if side is app:
+                return app.getpeercert(True)
+    raise ssl.SSLError("the certificate could not be read back")
+
+
+class Challenges:
+    """
+    The one-time numbers of logins. None is kept when it is given out, so
+    asking for them fills nothing: each is its time, 16 random bytes and a
+    MAC under a key that lives as long as this process (so a number from
+    before a restart, whose use is forgotten, is not taken either). Kept are
+    those that were used, until they are too old anyway.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self._key = os.urandom(32)
+        # Not since when the server runs: that is nobody's business.
+        self._zero = clock() - int.from_bytes(os.urandom(4), "big")
+        self._used = {}                         # number -> when it is too old
+        self._lock = threading.Lock()
+
+    def _now(self) -> int:
+        return int((self.clock() - self._zero) * 1000)
+
+    def _mac(self, body: bytes) -> bytes:
+        return hmac.new(self._key, b"challenge|" + body,
+                        hashlib.sha256).digest()
+
+    def new(self) -> str:
+        body = struct.pack(">Q", self._now()) + os.urandom(16)
+        return _b64(body + self._mac(body))
+
+    def _ends(self, nonce) -> int:
+        """When this number ends, or V2Error unless it is one of ours, still
+        good and written as it was given out."""
+        try:
+            raw = base64.b64decode(nonce.encode("ascii"), validate=True)
+        except Exception:
+            raw = b""
+        if len(raw) == 56 and _b64(raw) == nonce and \
+                hmac.compare_digest(self._mac(raw[:24]), raw[24:]):
+            ends = struct.unpack(">Q", raw[:8])[0] + CHALLENGE_SECONDS * 1000
+            if self._now() <= ends:
+                return ends
+        raise self._refused()
+
+    @staticmethod
+    def _refused() -> "V2Error":
+        return V2Error(412, "The one-time number of this request is too old, "
+                            "or was used before. Try again.")
+
+    def check(self, nonce) -> None:
+        """V2Error unless this number can still be used."""
+        self._ends(nonce)
+        with self._lock:
+            if nonce in self._used:
+                raise self._refused()
+
+    def use(self, nonce) -> None:
+        """Take it, once; V2Error for the second one, also at the same time."""
+        ends = self._ends(nonce)
+        with self._lock:
+            now = self._now()
+            for old in [n for n, at in self._used.items() if at < now]:
+                del self._used[old]
+            if nonce in self._used:
+                raise self._refused()
+            if len(self._used) >= MAX_USED_CHALLENGES:
+                raise V2Error(429, "Too many logins at once. Wait a minute, "
+                                   "then try again.")
+            self._used[nonce] = ends
+
+
+class Claim:
+    """What an app says it is connected to, with its one-time number and its
+    signature: the fields nonce, certificate, origin and signature of a
+    request. Only their form is checked here."""
+
+    def __init__(self, body: dict):
+        self.nonce, self.certificate, self.origin = (
+            body.get(name) for name in ("nonce", "certificate", "origin"))
+        if None in (self.nonce, self.certificate, self.origin,
+                    body.get("signature")):
+            raise V2Error(400, "The signature for this server is missing. This "
+                               "server needs SecretSpace 6.0.0 or newer: "
+                               "update SecretSpace, then sync again.")
+        if not isinstance(self.nonce, str) or len(self.nonce) > 200:
+            raise V2Error(400, "The one-time number is not valid.")
+        if not isinstance(self.certificate, str) or \
+                not _CERTIFICATE.fullmatch(self.certificate):
+            raise V2Error(400, "The certificate's SHA-256 is not valid.")
+        found = _ORIGIN.fullmatch(self.origin) \
+            if isinstance(self.origin, str) else None
+        if not found or int(found.group(3)) > 65535:
+            raise V2Error(400, "The server's address in the request is not "
+                               "valid.")
+        if (found.group(1) == "http") != (self.certificate == "-"):
+            raise V2Error(400, "The server's address and certificate in the "
+                               "request do not go together.")
+        self.signature = _unb64(body["signature"], "The signature", 64)
+
+    def signed_by(self, key: str, what: str, username: str,
+                  extra: str) -> bool:
+        """Did the key (base64) sign this, for ``what``? With no key, no; but
+        only after as much work as for one, so that the time an answer takes
+        does not say which names exist."""
+        try:
+            public = base64.b64decode(key) if key else b""
+        except ValueError:
+            public = b""
+        good = ed25519_verify(public or _ED_BASE, signed_message(
+            what, username, self.nonce, self.certificate, self.origin, extra),
+            self.signature)
+        return good and bool(public)
+
+    def check_server(self, here: Identity) -> None:
+        """V2Error (421) unless the server the app is connected to is this
+        one. Only asked once the signature was right."""
+        if here.certificate and self.certificate == here.certificate:
+            return
+        if _same_origin(self.origin) in here.public_urls:
+            return
+        if not here.certificate and not here.public_urls and \
+                self.certificate == "-":
+            return              # plain http, and nothing to compare with
+        raise V2Error(421, "This server does not know the address you use "
+                           f"({self.origin}), so it refused the login. If "
+                           "there is a reverse proxy in front of it, its admin "
+                           "enters this address on the server: " +
+                           setup_command("public-urls " + self.origin) +
+                           ". If there should be none, someone may be between "
+                           "you and the server: do not use this connection.")
 
 
 # ===========================================================================
@@ -596,6 +953,23 @@ def _recovery_sig(body: dict) -> str:
     return _b64(_unb64(value, "The recovery copy's signature"))
 
 
+def _public_key(value, what: str) -> str:
+    """An Ed25519 public key as it is stored, or V2Error."""
+    if value is None:
+        raise V2Error(400, f"{what} is missing. This server needs SecretSpace "
+                           "6.0.0 or newer: update SecretSpace, then sync "
+                           "again.")
+    raw = _unb64(value, what, 32)
+    if not ed25519_key_ok(raw):
+        raise V2Error(400, f"{what} is not a public key.")
+    return _b64(raw)
+
+
+def _text_hash(sealed: str) -> str:
+    """The SHA-256 of a sealed text as it came (its base64)."""
+    return hashlib.sha256(sealed.encode("ascii")).hexdigest()
+
+
 def keyset_kdf(sealed: str, recovery: bool = False) -> dict:
     """
     The key-derivation header of a sealed keyset (what a new device needs to
@@ -780,6 +1154,8 @@ class AccountStore:
         self.root = os.path.join(os.path.abspath(store_root), V2_DIR)
         self.vaults = Store(os.path.join(self.root, "vaults"))
         self.names = NameLimit(*NAME_FAILURES)
+        self.challenges = Challenges()
+        self.asked = AddressLimit(*ADDRESS_LOOKUPS)
         # (username (lower), counted_address) -> [[times], pause logged]
         self._failures = collections.OrderedDict()
         # username (lower) -> the addresses it logged in from, newest last
@@ -1001,9 +1377,9 @@ class AccountStore:
         kdf = keyset_kdf(body.get("keyset"))
         keyset_kdf(body.get("recovery"), recovery=True)
         public_key = _unb64(body.get("public_key"), "The public key", 32)
-        signing_key = body.get("signing_key")
-        if signing_key is not None:
-            signing_key = _b64(_unb64(signing_key, "The signing key", 32))
+        signing_key = _public_key(body.get("signing_key"), "The signing key")
+        login_public = _public_key(body.get("login_public"),
+                                   "The login's public key")
         # The post-quantum keys: all four, always (5.0 is post-quantum only).
         pq_keys = _pq_keys(body)
         proof = body.get("recovery_proof")
@@ -1030,8 +1406,9 @@ class AccountStore:
                 "username": username,
                 "created_at": utc_now(),
                 "login": hash_login_key(login_key),
+                "login_public": login_public,
                 "public_key": _b64(public_key),
-                "signing_key": signing_key or "",
+                "signing_key": signing_key,
                 **pq_keys,
                 "recovery_check": proof,
                 "keyset": body["keyset"],
@@ -1079,6 +1456,18 @@ class AccountStore:
             while len(self._failures) > MAX_NAMES_COUNTED:
                 self._failures.popitem(last=False)
 
+    def _try_forgiven(self, username: str, address: str) -> None:
+        """The try just counted was right, but could not be let in for
+        another reason: it does not count, and changes nothing else."""
+        name, where = username.lower(), counted_address(address)
+        with self._failure_lock:
+            entry = self._failures.get((name, where))
+            if entry and entry[0]:
+                entry[0].pop()
+            known = where in self._known.get(name, ())
+        if not known:
+            self.names.give_back(name)
+
     def _try_worked(self, username: str, address: str) -> None:
         """The try just counted was right: this address starts from none, and
         the name no longer makes it wait for what others do."""
@@ -1094,31 +1483,62 @@ class AccountStore:
         if new:                             # a known one was never counted
             self.names.give_back(name)
 
-    def login(self, body: dict, address: str = "") -> dict:
+    @staticmethod
+    def _unchanged(record, before, *fields) -> bool:
+        """Are these fields of the account still what they were when they
+        were checked, outside the lock?"""
+        return record is not None and before is not None and all(
+            record.get(f) == before.get(f) for f in fields)
+
+    def login(self, body: dict, address: str = "",
+              here: Identity = PLAIN_HTTP) -> dict:
+        """
+        The Login Key, and the login's signature for this server (``here``).
+        An account from before 6.0 has no key to check the signature with
+        yet: its Login Key alone opens a session that can only hand that key
+        in (ENROL_ROUTES), and that takes the account's signing key.
+        """
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
             raise V2Error(400, "Not a valid username.")
         login_key = _unb64(body.get("login_key"), "The login key", LOGIN_KEY_LEN)
+        claim = Claim(body)
+        self.challenges.check(claim.nonce)
         self._count_try(username, address)
         record = self.account(username)
-        # Hash even when there is no such account, so the answer takes as long
-        # either way and its timing does not tell which names exist.
-        stored = record["login"] if record else _NOBODY
-        ok = login_key_matches(login_key, stored) and record is not None
+        # Hash and verify even when there is no such account or the key is
+        # wrong, so the answer takes as long either way and its timing does
+        # not tell which names exist.
+        ok = login_key_matches(login_key, record["login"] if record
+                               else _NOBODY) and record is not None
+        public = (record or {}).get("login_public", "")
+        signed = claim.signed_by(public, "login", username, "-")
+        enrol = not public
         token = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
-        with _lock:
-            # The check above took a while: the password may have been changed
-            # (which ends every session) or the account turned off since.
-            now = self.account(username) if ok else None
-            if not now or now.get("disabled") or now["login"] != stored:
-                raise V2Error(401, "Wrong username, master password or "
-                                   "Secret Key.")
-            self._write_json(self._session_path(token), {
-                "username": username, "expires": time.time() + SESSION_SECONDS})
+        try:
+            with _lock:
+                # The check above took a while: the password may have been
+                # changed (which ends every session) or the account turned
+                # off since.
+                now = self.account(username) if ok and (signed or enrol) \
+                    else None
+                if not self._unchanged(now, record, "login", "login_public",
+                                       "signing_key") or now.get("disabled"):
+                    raise V2Error(401, "Wrong username, master password or "
+                                       "Secret Key.")
+                if not enrol:
+                    claim.check_server(here)
+                self.challenges.use(claim.nonce)
+                self._write_session(token, username,
+                                    time.time() + SESSION_SECONDS, enrol)
+        except V2Error as e:
+            if e.status != 401:
+                self._try_forgiven(username, address)
+            raise
         self._try_worked(username, address)
         self._drop_expired_sessions()
         return {"session": token, "username": username,
-                "expires_in": SESSION_SECONDS}
+                "expires_in": SESSION_SECONDS, "enrol": enrol}
 
     # -- sessions -----------------------------------------------------------
     def _session_path(self, token: str) -> str:
@@ -1126,20 +1546,34 @@ class AccountStore:
         name = hashlib.sha256(token.encode("utf-8")).hexdigest()
         return os.path.join(self.root, "sessions", name + ".json")
 
-    def session_user(self, token: str):
-        """The username a session token belongs to, or None."""
+    def _write_session(self, token: str, username: str, expires: float,
+                       enrol: bool) -> None:
+        self._write_json(self._session_path(token), {
+            "username": username, "expires": expires,
+            "login": "enrol" if enrol else "signed"})
+
+    def session(self, token: str):
+        """(username, whether it may only hand in the login's public key) of
+        a session token, or None. One from before 6.0, which says nothing of
+        how it was opened, counts as ended: the app logs in again."""
         if not token or len(token) > 200:
             return None
         try:
             session = self._read_json(self._session_path(token))
         except (OSError, ValueError):
             return None
-        if not session or session.get("expires", 0) < time.time():
+        if not session or session.get("expires", 0) < time.time() or \
+                session.get("login") not in ("signed", "enrol"):
             return None
         record = self.account(session.get("username", ""))
         if not record or record.get("disabled"):
             return None
-        return record["username"]
+        return record["username"], session["login"] != "signed"
+
+    def session_user(self, token: str):
+        """The username a session token belongs to, or None."""
+        session = self.session(token)
+        return session[0] if session else None
 
     def still_allowed(self, token: str, username: str) -> None:
         """
@@ -1224,9 +1658,17 @@ class AccountStore:
             view["key_sig_pq"] = member.get("key_sig_pq", "")
         return view
 
-    def me(self, username: str) -> dict:
+    def me(self, username: str, enrol: bool = False) -> dict:
+        """The account as its own devices see it. ``enrol``: only what a
+        device needs to open the keyset and hand in the login's public
+        key."""
         record = self.account(username)
         vault_id = record["personal_vault"]
+        if enrol:
+            return {"username": record["username"], "keyset": record["keyset"],
+                    "kdf": record["kdf"], "format": self.account_format(record),
+                    "personal_vault": vault_id,
+                    "login_public": record.get("login_public", "")}
         vaults = []
         for each in [vault_id] + list(record.get("vaults", [])):
             view = self._vault_view(username, each)
@@ -1234,6 +1676,7 @@ class AccountStore:
                 vaults.append(view)
         return {"username": record["username"], "public_key": record["public_key"],
                 "signing_key": record.get("signing_key", ""),
+                "login_public": record.get("login_public", ""),
                 **_pq_view(record),
                 "can_recover": bool(record.get("recovery_check")),
                 "keyset": record["keyset"], "recovery": record["recovery"],
@@ -1247,11 +1690,81 @@ class AccountStore:
         """1 for an account from SecretSpace 3 not converted yet, else 2."""
         return int((record or {}).get("format", FORMAT_OLD) or FORMAT_OLD)
 
-    def change_keyset(self, username: str, body: dict, keep_token: str) -> bool:
+    def vouched(self, username: str, body: dict, here: Identity,
+                sets_signing_key: bool = False) -> dict:
+        """
+        Check that the account's signing key signed the login's public key in
+        ``body``, for this server: what it takes to change how the account
+        logs in, whatever session asks. Done before the lock, as it takes a
+        moment; _take_vouched looks again inside it. ``sets_signing_key``:
+        an account that never sent its signing key (not synced since
+        SecretSpace 3.0) may send it in the same body.
+        """
+        claim = Claim(body)
+        public = _public_key(body.get("login_public"), "The login's public key")
+        given = body.get("signing_key") if sets_signing_key else None
+        if given is not None:
+            given = _public_key(given, "The signing key")
+        self.challenges.check(claim.nonce)
+        key = (self.account(username) or {}).get("signing_key", "")
+        if key and given and given != key:
+            raise V2Error(409, "This account already has a signing key; it "
+                               "cannot be replaced.")
+        if not key and not given:
+            raise V2Error(409, "This account's signing key is not on this "
+                               "server yet. Update SecretSpace, then sync "
+                               "again.")
+        if not claim.signed_by(key or given, "login key", username, public):
+            raise V2Error(403, "The account's signature is missing or wrong. "
+                               "Nothing was changed.")
+        claim.check_server(here)
+        return {"login_public": public, "signing_key": key or given,
+                "nonce": claim.nonce}
+
+    def _take_vouched(self, record: dict, vouched: dict) -> None:
+        """Inside the lock: put what vouched() checked into the account's
+        ``record``, not written yet, and use up its one-time number."""
+        if record.get("signing_key", "") not in ("", vouched["signing_key"]):
+            raise V2Error(409, "This account already has a signing key; it "
+                               "cannot be replaced.")
+        self.challenges.use(vouched["nonce"])
+        record.update({"signing_key": vouched["signing_key"],
+                       "login_public": vouched["login_public"]})
+
+    def _session_signed(self, token: str) -> None:
+        """This session may do everything now: its device has shown that it
+        holds the account's keys."""
+        session = self._read_json(self._session_path(token)) if token else None
+        if session and session.get("login") == "enrol":
+            self._write_session(token, session["username"], session["expires"],
+                                False)
+
+    def set_login_public(self, username: str, vouched: dict,
+                         token: str) -> bool:
+        """
+        The login's public key of an account from before 6.0. Once: another
+        one comes only with the password it belongs to (change_keyset), so a
+        request from before a password change cannot put the old one back.
+        False when it was there already.
+        """
+        with _lock:
+            record = self.account(username)
+            had = record.get("login_public", "")
+            if had and had != vouched["login_public"]:
+                raise V2Error(409, "This account's login was changed on "
+                                   "another device. Log in again.")
+            self._take_vouched(record, vouched)
+            self._write_json(self._account_path(username), record)
+            self._session_signed(token)
+        return not had
+
+    def change_keyset(self, username: str, body: dict, keep_token: str,
+                      vouched: dict) -> bool:
         """
         A new master password: the same keys under a new seal, and the Login
-        Key that goes with it. Every other session of the account ends -- a
-        password is changed when it may have leaked.
+        Key and the login's public key (``vouched``) that go with it. Every
+        other session of the account ends -- a password is changed when it may
+        have leaked.
 
         It is also how an account from SecretSpace 3 is converted: the same
         keys sealed in the new format. Returns True when this call converted
@@ -1268,6 +1781,7 @@ class AccountStore:
                 raise V2Error(409, "This account was converted to the new "
                                    "format on another device. Update "
                                    "SecretSpace on this one.")
+            self._take_vouched(record, vouched)
             record.update({"login": hash_login_key(login_key),
                            "keyset": body["keyset"], "kdf": kdf,
                            "format": new_format,
@@ -1277,6 +1791,7 @@ class AccountStore:
             self._write_json(self._account_path(username), record)
             self._drop_expired_sessions(user_to_end=username,
                                         keep_token=keep_token)
+            self._session_signed(keep_token)
         return new_format > had
 
     def set_signing_key(self, username: str, body: dict) -> None:
@@ -1378,12 +1893,15 @@ class AccountStore:
         return {"username": name,
                 "recovery": _b64(header + filler[:_RECOVERY_BODY])}
 
-    def recover(self, body: dict, address: str = "") -> dict:
+    def recover(self, body: dict, address: str = "",
+                here: Identity = PLAIN_HTTP) -> dict:
         """
         A forgotten master password: the device opened the recovery copy
-        with the phrase, proves it holds the account's keys, and sends the
-        same keys under a new password (and the Login Key that goes with
-        it) and under a new phrase. Every session of the account ends.
+        with the phrase, proves it holds the account's keys (the proof, and a
+        signature by the signing key for this server), and sends the same
+        keys under a new password (with the Login Key and the login's public
+        key that go with it) and under a new phrase. Every session of the
+        account ends.
         """
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
@@ -1394,23 +1912,39 @@ class AccountStore:
         kdf = keyset_kdf(body.get("keyset"))
         keyset_kdf(body.get("recovery"), recovery=True)
         recovery_sig = _recovery_sig(body)
+        login_public = _public_key(body.get("login_public"),
+                                   "The login's public key")
+        claim = Claim(body)
+        self.challenges.check(claim.nonce)
         self._count_try(username, address)
-        record = self.account(username)
-        stored = (record or {}).get("recovery_check")
-        # Hash even when there is nothing to compare with, as login does.
+        before = self.account(username) or {}
+        stored = before.get("recovery_check")
+        # Hash and verify even when there is nothing to compare with, as
+        # login does.
         ok = login_key_matches(proof, stored or _NOBODY) and stored is not None
+        ok = claim.signed_by(before.get("signing_key", ""), "recover", username,
+                             f"{login_public} {_text_hash(body['keyset'])} "
+                             f"{_text_hash(body['recovery'])}") and ok
         with _lock:
             # As login: what was checked must still be so.
             record = self.account(username) if ok else None
-            if not record or record.get("disabled") or \
-                    record.get("recovery_check") != stored:
-                # One answer for a wrong proof, no such account, a disabled
-                # one and one that never sent its proof: anyone can ask.
+            if not self._unchanged(record, before, "recovery_check",
+                                   "signing_key", "login", "login_public") or \
+                    record.get("disabled"):
+                # One answer for a wrong proof or signature, no such account,
+                # a disabled one and one that never sent its proof: anyone
+                # can ask.
                 raise V2Error(401, "The recovery phrase does not open this "
                                    "account on this server. (If the account "
                                    "has not synced since SecretSpace 3.0, "
                                    "first sync it once from a device that "
                                    "still has it.)")
+            try:
+                claim.check_server(here)
+                self.challenges.use(claim.nonce)
+            except V2Error:
+                self._try_forgiven(username, address)
+                raise
             self._try_worked(username, address)
             new_format = keyset_format(body["keyset"])
             if new_format < self.account_format(record):
@@ -1418,6 +1952,7 @@ class AccountStore:
                                    "format on another device. Update "
                                    "SecretSpace on this one.")
             record.update({"login": hash_login_key(login_key),
+                           "login_public": login_public,
                            "keyset": body["keyset"], "kdf": kdf,
                            "format": new_format,
                            "recovery": body["recovery"],
@@ -2200,12 +2735,22 @@ def accounts_of(sync) -> AccountStore:
     """The sync server's AccountStore, made on first use from its store, so
     a server set up in code (the tests, the clients' test copies) gets v2
     without extra wiring."""
-    found = getattr(sync, "accounts", None)
-    if found is None:
-        found = sync.accounts = AccountStore(
-            sync.store.root, getattr(sync, "log_addresses", "full"),
-            getattr(sync, "log_days", 0))
+    with _lock:             # one only: it remembers the numbers used
+        found = getattr(sync, "accounts", None)
+        if found is None:
+            found = sync.accounts = AccountStore(
+                sync.store.root, getattr(sync, "log_addresses", "full"),
+                getattr(sync, "log_days", 0))
     return found
+
+
+#: All that a session may do which was opened with the Login Key alone, by an
+#: account from before 6.0 (AccountStore.login): (method, the parts of the
+#: path after /v2/). Any other call is refused, in one place (_v2_route), so
+#: a new one is as well until it is written here. (GET /v2/challenge, which
+#: such a device needs too, takes no session.)
+ENROL_ROUTES = frozenset({("GET", "me"), ("PUT", "me", "keyset"),
+                          ("PUT", "me", "login-key"), ("POST", "logout")})
 
 
 class _TimedReader(io.RawIOBase):
@@ -2444,6 +2989,9 @@ class Handler(TimedHandler):
             # "pq-only" = SecretSpace 5.0: only hybrid wrapped keys, each with
             # its ML-DSA signature, sign-up with post-quantum keys, sharing
             # only with accounts that have them, apps 5.0.0 or newer (5.0.0).
+            # "login-sig" = a login, a new password and a recovery carry a
+            # signature for this server (GET /v2/challenge, PUT
+            # /v2/me/login-key), apps 6.0.0 or newer (6.0.0).
             # "admin_port" (not a feature: a field) = the port the admin web
             # page runs on, 0 when it is off or could not start (5.1.6). An
             # app links to https://<host>[:port]/admin from it, without
@@ -2456,7 +3004,7 @@ class Handler(TimedHandler):
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
                                                  "pq2", "pq-only",
-                                                 "admin-web"],
+                                                 "admin-web", "login-sig"],
                                     "admin_port": int(getattr(
                                         self.server, "admin_port", 0) or 0)})
         if self._refused():
@@ -2656,14 +3204,17 @@ class Handler(TimedHandler):
         tried = body.get("username")
         tried = tried if isinstance(tried, str) and valid_username(tried) else "?"
         try:
-            reply = call(body, address)
+            reply = call(body, address, self.server.identity())
         except V2Error as e:
             if e.status == 429:             # the name's own pause
                 accounts.tries.give_back(address, 1 - PAUSED_TRY_COST)
+            elif e.status == 421:           # right, but by an unknown address
+                accounts.tries.give_back(address)
             if not e.repeated:
                 accounts.audit(None, failed, tried, address, status=e.status)
             raise
         accounts.tries.give_back(address)
+        accounts.asked.give_back(address)
         return reply
 
     def _v2_route(self, method, parts):
@@ -2677,6 +3228,12 @@ class Handler(TimedHandler):
             self._within(accounts.lookups)
             return self._send(200, accounts.prelogin(parts[1]))
         address = self.client_address[0]
+        if route == ("GET", "challenge", 1):
+            # Counted apart from the questions about names, and off the count
+            # again when it was used for something right: syncing goes on when
+            # someone behind the same address asked too much.
+            self._within(accounts.asked)
+            return self._send(200, {"nonce": accounts.challenges.new()})
         if route == ("POST", "login", 1):
             reply = self._open_try(accounts.login, "login_failed", address)
             accounts.audit(None, "login", reply["username"], address)
@@ -2722,32 +3279,50 @@ class Handler(TimedHandler):
 
         # -- everything else needs a session -------------------------------
         token = self._bearer()
-        username = accounts.session_user(token)
-        if username is None:
+        session = accounts.session(token)
+        if session is None:
             return self._error(401, "Not logged in, or the login has expired.")
+        username, enrol = session
+        if enrol and (method, *parts) not in ENROL_ROUTES:
+            return self._error(403, "This account's login is not complete on "
+                                    "this server yet. Update SecretSpace to "
+                                    f"{MIN_CLIENT['windows']} or newer, then "
+                                    "sync again.")
 
         if route == ("GET", "me", 1):
-            return self._send(200, accounts.me(username))
+            return self._send(200, accounts.me(username, enrol))
         if route == ("POST", "logout", 1):
             accounts.logout(token)
             return self._send(200, {})
         if route == ("PUT", "me", 2) and parts[1] in (
-                "keyset", "signing-key", "pq-keys", "recovery-proof",
-                "recovery"):
+                "keyset", "login-key", "signing-key", "pq-keys",
+                "recovery-proof", "recovery"):
             body = self._read_body()
+            vouched = accounts.vouched(
+                username, body, self.server.identity(),
+                sets_signing_key=parts[1] == "login-key") \
+                if parts[1] in ("keyset", "login-key") else None
 
             def keyset():
-                converted = accounts.change_keyset(username, body,
-                                                   keep_token=token)
+                converted = accounts.change_keyset(username, body, token,
+                                                   vouched)
+                accounts.asked.give_back(address)
                 accounts.audit(None, "account_converted" if converted
                                else "password_changed", username, address)
+
+            def login_key():
+                new = accounts.set_login_public(username, vouched, token)
+                accounts.asked.give_back(address)
+                if new:
+                    accounts.audit(None, "login_key_added", username, address)
 
             def recovery():
                 accounts.set_recovery_copy(username, body)
                 accounts.audit(None, "recovery_phrase_changed", username,
                                address)
             change = {
-                "keyset": keyset, "recovery": recovery,
+                "keyset": keyset, "login-key": login_key,
+                "recovery": recovery,
                 "signing-key": lambda: accounts.set_signing_key(username, body),
                 "pq-keys": lambda: accounts.set_pq_keys(username, body),
                 "recovery-proof":
@@ -5636,6 +6211,7 @@ class AdminHandler(TimedHandler):
         "login": "signed in",
         "login_failed": "tried to sign in",
         "password_changed": "changed the account's password",
+        "login_key_added": "added the signature to the account's login",
         "account_created": "made an account (signed up)",
         "account_converted": "moved the account to post-quantum keys",
         "account_recovered": "recovered the account",
@@ -5952,6 +6528,21 @@ class AdminHandler(TimedHandler):
                        confirm="Make a new certificate? Every device then "
                                "needs the new certificate file."),
                    cancel="/admin/network") + "</section>")
+        # The addresses of a reverse proxy: shown, and changed by the setup.
+        urls = [u for u in getattr(sync, "public_urls", ()) if u]
+        command = setup_command("public-urls " + (
+            ",".join(urls) or "https://pass.example.com"))
+        proxy = (
+            '<section class="card"><h2>Behind a reverse proxy</h2>'
+            '<p class="muted state">A login is good for one server only: the '
+            "app signs which certificate it sees. Behind a reverse proxy that "
+            "is not this server's, so the addresses the apps use are entered "
+            "here. Without a proxy there is nothing to do.</p>" +
+            ('<div class="chips">' + "".join(
+                f'<span class="chip">{_e(u)}</span>' for u in urls) + "</div>"
+             if urls else '<p class="state">No address is entered.</p>') +
+            '<p class="muted">Change it on the server: <code>'
+            f"{_e(command)}</code> (<code>none</code> clears it).</p></section>")
         # Who may open this page: admin_networks, one chip each. A chip's x
         # sends the list without it; the one that lets you in has none.
         listed = [str(n) for n in state.networks]
@@ -6031,7 +6622,7 @@ class AdminHandler(TimedHandler):
                 '<input name="arg1" required size="18" placeholder="e.g. '
                 '10.20.0.0/24" aria-label="Address or network to allow">',
                 "Allow") + "</section>")
-        body = f'<div class="grid2">{ports}{certificate}</div>{admins}{firewall}'
+        body = f'<div class="grid2">{ports}{certificate}</div>{proxy}{admins}{firewall}'
         return self._page("Network and HTTPS", body, session, "network",
                           sub="Ports, who may reach the server, and its "
                               "certificate. Every change asks for your "
@@ -6174,6 +6765,22 @@ def resolve_log(args, environ=None):
         print(f"{e} Until that is set right, no log lines are removed.")
         days = 0
     return addresses, days
+
+
+def resolve_public_urls(args, environ=None) -> list:
+    """The addresses the apps reach this server at when that is not its own
+    (a reverse proxy): the flag wins, then $SECRETSPACE_PUBLIC_URLS. A bad
+    value never stops the server, and never makes it take more than it
+    should: it then counts as an address nobody uses."""
+    environ = os.environ if environ is None else environ
+    given = getattr(args, "public_urls", None)
+    text = given if given is not None else env_setting(environ, "PUBLIC_URLS")
+    try:
+        return check_public_urls(text)
+    except ValueError as e:
+        print(f"{e} Until that is set right, no login by a public address "
+              "works.")
+        return [""]
 
 
 def start_pruning(accounts, sleep=time.sleep) -> None:
@@ -6347,6 +6954,9 @@ class SyncServer(ThreadingHTTPServer):
 
     ssl_context = None
     tls_cert = None
+    #: The addresses the admin entered (resolve_public_urls).
+    public_urls = ()
+    _certificate = (None, "")       # an ssl_context, and what it shows
     #: What the logs keep (resolve_log).
     log_addresses = "full"
     log_days = 0
@@ -6371,6 +6981,16 @@ class SyncServer(ThreadingHTTPServer):
         # Connections open now (MAX_KEEPALIVE_CONNECTIONS).
         self.open_connections = 0
         self._open_lock = threading.Lock()
+
+    def identity(self) -> Identity:
+        """What a login's signature must be for."""
+        context, shown = self.ssl_context, ""
+        if context is not None:
+            known, shown = self._certificate
+            if known is not context:
+                shown = hashlib.sha256(loaded_certificate(context)).hexdigest()
+                self._certificate = (context, shown)
+        return Identity(shown, tuple(self.public_urls))
 
     def handle_error(self, request, client_address):
         """An error in a connection's thread, to the log. (Not the standard
@@ -6623,6 +7243,10 @@ def main(argv=None):
                         help="remove lines of the audit logs older than N "
                              "days (default: $SECRETSPACE_LOG_DAYS, else 0: "
                              "never)")
+    parser.add_argument("--public-urls", metavar="URLS",
+                        help="behind a reverse proxy: the addresses the apps "
+                             "use, comma-separated (default: "
+                             "$SECRETSPACE_PUBLIC_URLS, else none)")
     parser.add_argument("--settings", metavar="FILE",
                         help="sync.env, read by the admin page to show the "
                              "firewall settings")
@@ -6648,6 +7272,7 @@ def main(argv=None):
     httpd.token = token
     os.makedirs(httpd.store.root, exist_ok=True)
     httpd.log_addresses, httpd.log_days = resolve_log(args)
+    httpd.public_urls = resolve_public_urls(args)
 
     scheme = "http"
     cert, key = resolve_tls(args)
@@ -6655,6 +7280,7 @@ def main(argv=None):
         try:
             httpd.ssl_context = tls_context(cert, key)
             httpd.tls_cert = cert
+            httpd.identity()        # reads the certificate back, or says so
         except (OSError, ssl.SSLError) as e:
             sys.exit(f"Cannot use the TLS certificate {cert} with the key "
                      f"{key}: {e}. Make them again with the setup's `tls` "
@@ -6668,6 +7294,9 @@ def main(argv=None):
     # a silent journal after `systemctl start` reads as a failure.
     print(f"SecretSpace sync on {scheme}://{args.host}:{args.port}")
     print(f"Vault store: {httpd.store.root}")
+    if any(httpd.public_urls):
+        print("Public addresses (reverse proxy): " +
+              ", ".join(httpd.public_urls))
     if scheme == "http" and args.host not in ("127.0.0.1", "localhost"):
         print("NOTE: plain HTTP on a network address. Vaults are encrypted "
               "either way, but logins travel in the clear -- fine on "
