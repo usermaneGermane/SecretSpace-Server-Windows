@@ -324,10 +324,15 @@ def icacls(*args):
 def rights(path):
     """{SID: rights} as icacls names them, and whether any is inherited from
     above; read from the SDDL that Get-Acl gives, the same in any language."""
+    # Started from PowerShell 7 (as on GitHub) its module folders would be
+    # handed on, and Windows PowerShell cannot load Get-Acl from those.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     done = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
-         f"(Get-Acl -LiteralPath '{path}').Sddl"], capture_output=True, text=True)
+         f"(Get-Acl -LiteralPath '{path}').Sddl"], capture_output=True,
+        text=True, env=env)
     sddl = done.stdout.strip()
+    assert sddl, done.stderr        # nothing read is not "no rights"
     aces = re.findall(r"\(([^)]*)\)", sddl)
     return sddl, {ace.split(";")[5]: ace.split(";")[2] for ace in aces}
 
