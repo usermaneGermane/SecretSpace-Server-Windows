@@ -54,7 +54,7 @@ secret that matters never leaves your devices.
 
 It needs no Python: the installer brings everything with it.
 
-**Which apps it serves.** SecretSpace **5.0 and newer**, on Windows, Linux,
+**Which apps it serves.** SecretSpace **6.0 and newer**, on Windows, Linux,
 Android and iPhone: accounts and their vaults (*API v2* below). Older apps
 are refused and told to update; see [Compatibility](#compatibility).
 
@@ -71,6 +71,23 @@ have their own repositories:
 | [SecretSpace-Client-Linux](https://github.com/usermaneGermane/SecretSpace-Client-Linux) | the app for Linux — from source or a .deb package |
 | **SecretSpace-Server-Windows** (this one) | the server for Windows |
 | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | the same server for Linux, run by systemd |
+
+## New in 6.0.0: a login for one server only
+
+- **A login is good for this server and no other.** With what it sent until
+  now, an app also signs which server it is connected to. The server checks
+  that before it lets anyone in. See
+  [Logging in](#logging-in-600).
+- **A new password and a recovery are signed as well**, by the account's own
+  key.
+- **Update the server first, then every device.** Server 6.0 takes only apps
+  from 6.0 on. Until a device is updated it does not sync; its vaults open as
+  always. Accounts move by themselves at their first sync.
+- **Behind a reverse proxy** the admin enters the address the apps use, once:
+  see [Behind a reverse proxy](#behind-a-reverse-proxy-600). Without a proxy
+  there is nothing to set.
+- **Make a backup before the update.** Do not run a 5.x server on the store
+  again afterwards: see [Upgrading](#upgrading).
 
 ## New in 5.4.0: a security release
 
@@ -240,7 +257,8 @@ administrator rights) and it shows where the server listens now, then:
   4) Turn HTTPS on (a new certificate)
   5) Admin web page (admins, port)
   6) What the logs keep (addresses, days)
-  7) Close
+  7) Addresses behind a reverse proxy
+  8) Close
 ```
 
 After each choice the menu comes back, so you can change the port and then
@@ -249,7 +267,7 @@ a shortcut for each, and one to open the **server log**. From an
 administrator terminal, each one directly:
 
 ```
-"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" setup | show-token | new-token | log
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" setup | show-token | new-token | log | public-urls
 ```
 
 For a script, skip the questions: `… setup --host 0.0.0.0 --port 9443`.
@@ -447,9 +465,17 @@ Run the newer `SecretSpace-Server-Installer.exe`. It stops the server, replaces
 the program files, keeps the network, port and token without asking, and
 starts the server again — it is not the way to change the port.
 
-**Upgrade the server before the apps.** SecretSpace 4 does not sync with a
-server older than 2.1.0, and a master password should not be changed
+**Upgrade the server before the apps.** SecretSpace 6 does not sync with a
+server older than 6.0.0, and a master password should not be changed
 against a server older than the app.
+
+**Before the update to 6.0.0, make a backup** (**Backups** on the admin page).
+Then the server, then the apps. The store needs no conversion. Going back is
+another matter: a 5.x server does not know the login's signature, and a
+password changed there leaves an account that 6.0 cannot let in any more
+(recovering it with its 12 words puts that right). So if you must go back,
+restore the backup from before the update, and never run a 5.x server on a
+store that 6.0 has used.
 
 ## Upgrading a server from before 2.1.0
 
@@ -513,6 +539,8 @@ dropping it.
 | Server log: an address this PC no longer has | The network changed. Run the setup and pick again — every network (`0.0.0.0`) avoids this |
 | `Address already in use` in the log | Something else on the port. Pick another port in the setup |
 | SecretSpace: "Bad or missing sign-up code" | A stray space or line break when pasting; copy it again. Or the code was replaced: see **Sign-up** on the admin page |
+| SecretSpace: "This server does not know the address you use" | There is a reverse proxy in front of the server: enter its address, see [Behind a reverse proxy](#behind-a-reverse-proxy-600). If there is none, someone may be between the device and the server: do not use that connection |
+| SecretSpace: "This server needs SecretSpace 6.0.0 or newer" | Update the app on that device |
 | SecretSpace: "no longer syncs SecretSpace 2.x vaults" | The app is a 2.x one: see [Vaults of SecretSpace 2.x](#vaults-of-secretspace-2x-519) |
 | SecretSpace: "Could not reach …" | Wrong address or port in Settings → Sync, the PC is on another network, or the firewall is blocking it |
 | It worked, then stopped | The server's address changed — see below |
@@ -595,14 +623,57 @@ The app **pins** that certificate, so a machine pretending to be the server
 is refused. `tls show` says what is in use, `tls off` goes back to plain
 HTTP, `tls` again makes a new certificate (every device then needs it).
 
+### Behind a reverse proxy (6.0.0)
+
+Every login is signed for the server the app is connected to. With HTTPS on
+here that is this server's certificate, and nothing has to be set.
+
+A reverse proxy (nginx, Caddy, Traefik) ends the HTTPS connection itself, with
+its own certificate, which this server cannot see. Tell the server the address
+the apps use:
+
+```
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" public-urls https://pass.example.com    (set it, and restart)
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" public-urls                            (show it)
+"C:\Program Files\SecretSpace Server\SecretSpace-Server-Setup.exe" public-urls none                       (clear it)
+```
+
+- Several addresses: separate them with commas. Without a port, 443 is meant
+  (80 for `http://`). A path (`https://example.com/secretspace`) is not
+  possible.
+- It is the address as it is typed in Settings → Sync, not the one the proxy
+  uses to reach this server. A name with other letters than a-z goes in its
+  `xn--` form.
+- With HTTPS on here as well, devices may use either way: straight to the
+  server, or through the proxy.
+- Without HTTPS here, once an address is set only the listed ones work. A
+  device that also connects directly needs that address in the list too
+  (`http://192.168.1.50:8787`).
+- Without the setting, an app behind a proxy is told "This server does not know
+  the address you use", with the command to run. That comes only after a right
+  password, so it tells a stranger nothing.
+- The proxy must pass requests on as they are. It also makes everyone one
+  address for the [limits on trying](#limits-on-trying).
+
+**Addresses behind a reverse proxy** in the setup's menu does the same. The
+setting is `SECRETSPACE_PUBLIC_URLS` in `sync.env`, and the setup puts it in
+the server's task.
+The admin page shows it under **Network and HTTPS**.
+
+**Plain HTTP has no certificate to sign**, so there the signature protects
+only as far as the address goes: use HTTPS wherever you can. If you stay on
+HTTP, set the addresses the devices use with `public-urls`: then a login made
+for another address is refused here.
+
 ## API
 
 Every route but `/health` and those marked *anyone* below needs
 `Authorization: Bearer <session>`.
 An app says what it is in `X-SecretSpace-Client: windows/4.7.0`; one older
 than `min_client` gets `426` with the reason. An app that sends no such header
-(before Windows 4.7 / Linux 2.6) is not refused this way. From 5.0.0,
-`min_client` is 5.0.0 for every kind of app (see "SecretSpace Server 5.0").
+(before Windows 4.7 / Linux 2.6) is not refused this way. From 6.0.0,
+`min_client` is 6.0.0 for every kind of app (see
+[Logging in](#logging-in-600)).
 
 | Route | Method | Purpose |
 | --- | --- | --- |
@@ -685,6 +756,65 @@ devices verify it.
   300 KB, far under the 8 MiB body limit.
 - `/health` lists the feature `"pq2"`.
 
+### Logging in (6.0.0)
+
+To log in, an app needs two things: the **Login Key**, as before, and a
+**signature** (Ed25519) that names the server the app is connected to. The
+login's key pair comes from the master password and the Secret Key, like the
+Login Key but apart from it; the server has only the public half
+(`login_public`).
+
+1. `GET /v2/challenge` gives a one-time number.
+2. The app signs the text below, which holds that number, the certificate it
+   sees on this very connection, and the address it uses.
+3. `POST /v2/login` with the Login Key and the signature opens a session.
+
+What is signed, six lines of UTF-8 with a line feed between them and none at
+the end:
+
+```
+SecretSpace 6 <what>     login | login key | recover
+<username>               as the account is spelled on the server
+<nonce>                  as the server sent it
+<certificate>            SHA-256 of the server's certificate (DER), 64 small hex digits; "-" without HTTPS
+<origin>                 scheme://host:port: small letters, always with the port, IPv6 in [ ], no path
+<extra>                  login:     -
+                         login key: login_public, as sent
+                         recover:   login_public, the SHA-256 of keyset and that of recovery (hex, of the
+                                    base64 text), with one space between them
+```
+
+`login` is signed by the login's key pair; `login key` (for
+`PUT /v2/me/login-key` and `PUT /v2/me/keyset`) and `recover` by the account's
+signing key, which its devices keep in the sealed keyset. The request carries
+`nonce`, `certificate`, `origin` and `signature` (base64) as signed.
+
+- **Which server is meant.** With HTTPS on here, `certificate` must be this
+  server's own; `origin` is not looked at. With
+  [public addresses](#behind-a-reverse-proxy-600) set, `origin` must be one of
+  them; with both, either is enough. With neither, only plain HTTP (`-`) is
+  taken. If just this does not fit, the answer is **421** and says what the
+  admin sets; it does not count as a wrong try.
+- **A one-time number** is good once and for 120 seconds, on this server and
+  until it restarts. Otherwise **412**: ask for a new one and send the request
+  again. The server keeps none that was not used.
+- **One answer**, **401**, for a wrong Login Key, a wrong signature, a name
+  with no account and a disabled account, after the same work.
+- **Accounts from before 6.0** have no `login_public` yet. For them the right
+  Login Key opens a session that can only read what a device needs to open the
+  keyset (`GET /v2/me`: `username`, `keyset`, `kdf`, `format`,
+  `personal_vault`, `login_public`), hand in the public key
+  (`PUT /v2/me/login-key` or `/v2/me/keyset`) and log out; anything else is
+  **403**. The answer to the login says `"enrol": true`. The app does this by
+  itself at its next sync.
+- **Sessions from before the update end** with it: the apps log in again.
+- `login_public` and `signing_key` must be real Ed25519 public keys. The
+  server checks signatures in plain Python (RFC 8032) and never signs
+  anything.
+- `/health` lists the feature `"login-sig"`.
+- `tests/login-vectors.json` has worked examples with fixed keys, made by
+  `tests/make_login_vectors.py`.
+
 ### SecretSpace Server 5.0: post-quantum only (5.0.0)
 
 Step 4 of the post-quantum plan. From 5.0 every vault key the server takes
@@ -693,7 +823,7 @@ store (or of a backup) made from now on cannot be opened later with a
 quantum computer. All six SecretSpace apps (both clients, both servers,
 Android and iPhone) become 5.0.0 together.
 
-- **Apps 5.0.0 or newer only.** `min_client` is `5.0.0` for `windows`,
+- **Apps 5.0.0 or newer only** (6.0.0 from 6.0). `min_client` was `5.0.0` for `windows`,
   `linux`, `android` and `ios`. An app that sends its version
   (`X-SecretSpace-Client`) and is older gets **426**: "This server needs
   SecretSpace 5.0.0 or newer on this device. Update SecretSpace to 5.0.0 or
@@ -745,11 +875,13 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | Route | Method | Who | Purpose |
 | --- | --- | --- | --- |
 | `/v2/prelogin/<user>` | GET | anyone | the Argon2id salt and cost a device needs to turn the master password into keys. A name with no account gets a made-up, stable answer of the same shape, with a spelling of its own, as an account has. **429** when the address asked too often (5.1.10) |
-| `/v2/accounts` | POST | the sign-up code: the server's **token** until an admin sets one | make an account (and its personal vault) |
-| `/v2/login` | POST | anyone | Login Key → a session, valid 12 hours. Too many wrong tries, whether or not the name has an account, are **429**: see [Limits on trying](#limits-on-trying). **413** for a body over 64 KB |
+| `/v2/challenge` | GET | anyone | a one-time number for one signature: `{nonce}`, good for 120 seconds (6.0.0). **429** when the address asked too often |
+| `/v2/accounts` | POST | the sign-up code: the server's **token** until an admin sets one | make an account (and its personal vault). From 6.0.0 `login_public` and `signing_key` are required: Ed25519 public keys, 32 bytes in base64 (**400** otherwise) |
+| `/v2/login` | POST | anyone | the Login Key and the login's signature (6.0.0) → a session, valid 12 hours: `{username, login_key, nonce, certificate, origin, signature}` → `{session, username, expires_in, enrol}`. **401** for a wrong key, a wrong signature or no such account, **412** for a one-time number that is too old or used, **421** when only the server's address is unknown here; see [Logging in](#logging-in-600). Too many wrong tries, whether or not the name has an account, are **429**: see [Limits on trying](#limits-on-trying). **413** for a body over 64 KB |
 | `/v2/logout` | POST | session | end this session |
-| `/v2/me` | GET | session | the account: public key, signing key, post-quantum keys (`mlkem_public`, `mldsa_public`, `pq_sig`, `pq_sig_mldsa`; `""` until set), `can_recover` (whether a recovery proof is stored), keyset, recovery copy and its signature (`recovery_sig`, 5.4.0; `""` when it has none), its vaults (each with its role, key generation and member count) |
-| `/v2/me/keyset` | PUT | session | a new master password: new keyset and Login Key; every other session of the account ends |
+| `/v2/me` | GET | session | the account: public key, signing key, the login's public key (`login_public`, 6.0.0), post-quantum keys (`mlkem_public`, `mldsa_public`, `pq_sig`, `pq_sig_mldsa`; `""` until set), `can_recover` (whether a recovery proof is stored), keyset, recovery copy and its signature (`recovery_sig`, 5.4.0; `""` when it has none), its vaults (each with its role, key generation and member count) |
+| `/v2/me/keyset` | PUT | session | a new master password: new keyset and Login Key; every other session of the account ends. From 6.0.0 also `login_public`, with `nonce`, `certificate`, `origin` and a `signature` by the account's signing key, as for `login-key`: `{login_key, keyset, login_public, nonce, certificate, origin, signature}` |
+| `/v2/me/login-key` | PUT | session | the login's public key of an account from before 6.0.0: `{login_public, nonce, certificate, origin, signature}`, signed by the account's signing key; an account that has none on the server sends `signing_key` along. The session can then do everything. The same key again is **200**, another one **409** (it comes with a new password); **403** for a wrong signature, **412** and **421** as for a login (6.0.0) |
 | `/v2/vaults/<id>` | GET / PUT | session, member | the vault blob with its metadata (`blob: null` if nothing is stored yet); PUT: owner or editor, a vault file naming this vault (see *Uploads* below) |
 | `/v2/vaults/<id>/meta` | GET | session, member | its metadata |
 | `/v2/vaults` | POST | session | make a further vault, owned by the caller (**201**): `{id, name, wrapped_key, key_sig, key_sig_pq}` (from 5.0.0 the hybrid wrap and both signatures are required). **400** for a bad id, name or key, **409** if the id is in use, **403** past 50 vaults |
@@ -759,7 +891,7 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/me/pq-keys` | PUT | session | set the account's post-quantum keys: `{mlkem_public, mldsa_public, pq_sig, pq_sig_mldsa}`, 1184, 1952, 64 and 3309 bytes in base64. Once only: the same four again are **200**, any other **409**, a wrong length or a missing field **400** (see *Post-quantum keys* below) |
 | `/v2/accounts/<user>/public-key` | GET | session | another account's public key and signing key, and its name as the server spells it (the lookup ignores letter case). **404** for an unknown name. From 2.6.0 (Linux) / 2.5.0 (Windows) also its post-quantum keys (`""` until set) |
 | `/v2/recovery/<user>` | GET | anyone | the account's recovery copy: `{username, recovery}`, with the name as the server spells it (the lookup ignores letter case). A name with no account, or a disabled one, gets a made-up, stable copy of the same shape. **400** for an invalid name, **429** as for the pre-login |
-| `/v2/recovery` | POST | anyone | recover the account: `{username, recovery_proof, login_key, keyset, recovery}`. **200** with the right proof; **401** for a wrong proof, an unknown name, a disabled account or one with no proof stored yet (the same message for all; the last was a **409** up to 5.1.9); **400** for a bad input (a proof or Login Key that is not 32 bytes, a keyset that is a recovery copy or the other way round); **429** after too many wrong tries. An optional `recovery_sig` as in `PUT /v2/me/recovery` |
+| `/v2/recovery` | POST | anyone | recover the account: `{username, recovery_proof, login_key, login_public, keyset, recovery, nonce, certificate, origin, signature}` (the last four and `login_public` from 6.0.0; signed by the account's signing key). **200** with the right proof and signature; **412** and **421** as for a login; **401** for a wrong proof, a wrong signature, an unknown name, a disabled account or one with no proof stored yet (the same message for all; the last was a **409** up to 5.1.9); **400** for a bad input (a proof or Login Key that is not 32 bytes, a keyset that is a recovery copy or the other way round); **429** after too many wrong tries. An optional `recovery_sig` as in `PUT /v2/me/recovery` |
 | `/v2/me/recovery-proof` | PUT | session | store the recovery proof (hashed): `{recovery_proof}`, 32 bytes in base64. Once only: the same proof again is **200**, another one **409**, a wrong length or bad base64 **400** |
 | `/v2/me/recovery` | PUT | session | a new 12-word phrase: `{recovery}`, the keyset sealed under it. **400** if it is not a recovery copy (kdf byte 0); the old phrase then opens nothing. Optional from 5.4.0: `recovery_sig`, the account's signature of the copy, base64, at most 8 KB. The server keeps it and gives it back in `/v2/me`, unchecked; a copy sent without one removes the old one. Sign-up and recovery take it too |
 | `/v2/vaults/<id>/members` | GET | session, member | who is in the vault: `key_generation` and a list of `{username, role, added_by, added_at}`, sorted by name |
@@ -890,6 +1022,8 @@ phrase** when the master password is forgotten. It goes with the Windows
   (`PUT /v2/me/recovery-proof`); it cannot be replaced afterwards. Until then
   `can_recover` in `/v2/me` is false and a recovery answers **401**, as for a
   wrong proof (**409** up to 5.1.9, which told anyone that the account exists).
+- From 6.0.0 the recovery is also **signed by the account's signing key**, for
+  this server and for exactly what is stored; the proof alone is not enough.
 - With the right proof, `POST /v2/recovery` stores the same keys under the new
   password (a new keyset and Login Key) and under a new phrase (a new
   recovery copy), and **ends every session of the account**. The old Login Key
@@ -957,7 +1091,9 @@ an account or sign up. Three counts slow them down:
   logged in from (the last 16, since the server started) are still heard.
 - **Per address (5.1.10):** 300 failed logins, recoveries and sign-ups, then
   20 more a minute; and 120 questions about a name (the two `GET` calls), then
-  12 more a minute. A try that is refused because of the first two counts
+  12 more a minute. One-time numbers (`GET /v2/challenge`, 6.0.0) have a count
+  of their own, just as large; one that was used for a right login does not
+  count. A try that is refused because of the first two counts
   costs a twentieth of one. Past that the answer is **429** "Too many attempts
   from this address. Wait a minute, then try again."
 
@@ -1128,14 +1264,15 @@ are in `_v2\admin_web.json` (see
 ## Compatibility
 
 **From 5.0 every SecretSpace app and server has the same version number:**
-the same 5.x works together. Before 5.0 the apps and the servers each had
+6.x works with 6.x, and 5.x with 5.x. Before 5.0 the apps and the servers each had
 their own numbers, and they did not line up: Windows 4.5 and Linux 2.4 are
 the same app. Versions in one row belong together, and each needs a server
 of the version shown **or newer**, for Windows or Linux alike.
 
 | Windows app | Linux app | Server | Worth knowing |
 |---|---|---|---|
-| 5.0 and newer | 5.0 and newer | 5.0.0 | **post-quantum only**: every device and the server on 5.0 |
+| 6.0 and newer | 6.0 and newer | 6.0.0 | **a login is good for one server only**: every device and the server on 6.0 |
+| 5.0 – 5.4 | 5.0 – 5.4 | up to 5.4.0 | post-quantum only; needs a 5.x server. Server 6.0 no longer serves it |
 | 4.6 – 4.17 | 2.5 – 2.15 | 2.1.0 | keeps what a newer version added to your vaults, even if it does not know it |
 | 4.5 | 2.4 | 2.1.0 | the web address: update every device before you use it |
 | 4.4 | 2.3 | 2.1.0 | |
@@ -1149,11 +1286,19 @@ accounts as the Windows and Linux apps, side by side with them:
 
 | Android app | Server | Worth knowing |
 |---|---|---|
-| 5.0 and newer | 5.0.0 | post-quantum only, like every 5.0 app |
+| 6.0 and newer | 6.0.0 | a login is good for one server only, like every 6.0 app |
+| 5.0 – 5.4 | 5.0.0 up to 5.4.0 | post-quantum only, like every 5.x app |
 | 0.13 – 1.3 | 2.1.0 | a removed member's copy is deleted right after unlock (from 0.13.3; before, at the next Sync) |
 | 0.1 – 0.12 | 2.1.0 | a removed member's copy stays, marked; from 0.3 an account can also live on the phone only |
 
 - **Update the server first**, then the apps.
+- **SecretSpace 6.0 needs 6.0 everywhere.** Server 6.0.0 refuses apps older
+  than 6.0, and 6.0 apps need server 6.0.0. An app that is not updated yet
+  says so and does not sync; its vaults open as always and nothing is lost.
+  Accounts move to the new login by themselves at the first sync. Make a
+  backup of the server before the update: a 5.x server must not run on a store
+  that 6.0 has used. Behind a reverse proxy the server's admin enters the
+  address the apps use, once.
 - **Android opens accounts in the current format only** (Windows 4.x /
   Linux 2.x). An account still from 3.x / 1.x is refused until a PC
   converts it. Like 4.7 / 2.6, it tells the server what it is, and it opens
@@ -1233,7 +1378,7 @@ SecretSpace-Server-Windows/
 ## Development
 
 ```
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt      # pytest and cryptography, for the tests only
 python -m pytest -q
 ```
 
@@ -1247,6 +1392,12 @@ for every pull request and every push to `main`.
 (including two pushes racing for one revision), malformed and oversized
 bodies, the history limit and the access log. It is the same file in
 SecretSpace-Server-Linux.
+
+The server itself needs no package. `cryptography` is what the tests sign with
+(`tests/signed_login.py`), so that the server's own signature check is held
+against another one. `tests/login-vectors.json` is the same file in every
+SecretSpace repository that logs in; `python tests/make_login_vectors.py`
+writes it.
 
 `server/secretspace_server.py` and `server/secretspace_setup.py` are the same files
 as in SecretSpace-Server-Linux — `secretspace_setup.py` holds the setup for both

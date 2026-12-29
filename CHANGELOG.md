@@ -2,6 +2,21 @@
 
 Every released version of SecretSpace-Server-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [6.0.0](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v6.0.0) - 2026-12-29
+
+### New in 6.0.0: a login for one server only
+
+**Update the server and every device.** Server 6.0 works only with apps 6.0 or newer, and those need server 6.0. An app that is not updated yet says so and does not sync; its vaults open as always, and nothing is lost.
+
+- **A login is now good for one server only.** The app signs which server it is connected to, and the server checks that before it lets anyone in. What an app sends to one server is of no use at another.
+- **A new master password and a recovery are signed too**, by the account's own key, which only its devices have.
+- **Accounts move by themselves.** At the first sync with a 6.0 app the account hands in what the new login needs. Nobody has to type or choose anything.
+- **Behind a reverse proxy, one new setting.** The server cannot see the proxy's certificate, so its admin enters the address the apps use: **Addresses behind a reverse proxy** in the setup's menu (or `SecretSpace-Server-Setup.exe public-urls https://pass.example.com`). The admin page shows it under *Network and HTTPS*. Without a proxy there is nothing to set.
+
+For developers: `GET /v2/challenge` and `PUT /v2/me/login-key` are new. `POST /v2/login`, `PUT /v2/me/keyset` and `POST /v2/recovery` take `nonce`, `certificate`, `origin` and `signature`; the last two, and `POST /v2/accounts`, take `login_public`, and `POST /v2/accounts` needs `signing_key`. New answers: **412** (one-time number too old or used) and **421** (the server does not know the address). `/health` lists `login-sig`; `min_client` is 6.0.0. The setting is `SECRETSPACE_PUBLIC_URLS`. Everything is under *Logging in* in the README; `tests/login-vectors.json` has examples.
+
+*Works with:* Apps 6.0.0 and newer (Windows, Linux, Android, iPhone). Update the server first, then every device.
+
 ## [5.4.0](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v5.4.0) - 2026-12-28
 
 ### New in 5.4.0: a security release
