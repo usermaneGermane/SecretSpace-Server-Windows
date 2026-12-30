@@ -36,7 +36,7 @@ body:
     attributes:
       label: App version
       description: Settings → About in the app, the installer or package name, or the server's admin page.
-      placeholder: "5.4.0"
+      placeholder: "6.0.0"
     validations:
       required: true
   - type: input

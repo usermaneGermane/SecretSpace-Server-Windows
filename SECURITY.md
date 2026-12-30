@@ -57,10 +57,10 @@ There is **no bug bounty** and no payment for reports.
 
 | Version | Supported |
 |---|---|
-| The latest 5.x release of each app and of the server | Yes |
-| Older 5.x releases | No. Please update first and check the problem is still there. |
+| The latest 6.x release of each app and of the server | Yes |
+| Older 6.x releases | No. Please update first and check the problem is still there. |
 | Pre-releases (versions with `-alpha`, `-beta` or `-rc`) | Best effort; they are test versions |
-| Anything before 5.0 | No |
+| Anything before 6.0 | No. Please update the server, then every device. |
 
 The SecretSpace apps and servers share one version number. Apps and a server
 with the same major and minor version (x.y) work together. The browser
@@ -82,7 +82,7 @@ Out of scope, because SecretSpace does not claim to protect against them:
   server stores in plain form (metadata such as usernames, IP addresses and
   sizes);
 - denial of service by flooding a server with requests;
-- problems that need a modified or very old app, or a pre-5.0 version.
+- problems that need a modified or very old app, or a pre-6.0 version.
 
 If you are not sure whether something is in scope, report it anyway.
 

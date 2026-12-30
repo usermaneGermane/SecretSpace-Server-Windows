@@ -438,7 +438,7 @@ def test_other_setup_commands_keep_the_log_settings(configured):
 
 
 def test_the_menu_asks_for_them(configured):
-    out, _ = run_setup(configured, answers=["6", "short", "", "7"],
+    out, _ = run_setup(configured, answers=["6", "short", "", "8"],
                        argv=["menu"])
     assert "6) What the logs keep (addresses, days)" in out
     assert saved(configured)["LOG_ADDRESSES"] == "short"

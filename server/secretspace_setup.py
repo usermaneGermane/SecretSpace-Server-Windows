@@ -13,12 +13,14 @@ Linux (systemd):
     sudo python3 secretspace_setup.py admin port N | networks CIDRS|default
     sudo python3 secretspace_setup.py log [--addresses full|short|off]
                                           [--days N]
+    sudo python3 secretspace_setup.py public-urls [URLS|none]
 
 Windows (SecretSpace-Server-Installer.exe runs the first one for you):
     SecretSpace-Server-Setup.exe [setup] | new-token | show-token | remove
     SecretSpace-Server-Setup.exe admin password NAME | remove NAME | list
     SecretSpace-Server-Setup.exe admin port N | networks CIDRS|default
     SecretSpace-Server-Setup.exe log [--addresses full|short|off] [--days N]
+    SecretSpace-Server-Setup.exe public-urls [URLS|none]
 
 `setup` asks which address to listen on (listing this machine's networks)
 and which port, writes them to sync.env, creates the token if there is none
@@ -64,6 +66,11 @@ networks` says who may open it (the private ranges by default).
 devices connect from (`--addresses` full, short or off) and for how many days
 the lines of the audit logs stay (`--days`, 0 = no limit, the default). Both
 restart the server.
+
+`public-urls` is for a server behind a reverse proxy: the addresses the apps
+use (https://pass.example.com), comma-separated. A login is good for one
+server only, and the server cannot see the proxy's certificate, so it goes by
+these. `none` clears them, nothing shows them. It restarts the server.
 
 `admin-helper` is the privileged helper of that page, run by the system:
 on Linux the secretspace-admin-helper service, on a Unix socket only the
@@ -137,11 +144,13 @@ LOCALHOST = "127.0.0.1"
 #: sync.env keys, without their prefix. ALLOW_FROM is the extra addresses
 #: let through the firewall: only the setup (and the admin page, to show
 #: them) reads it. ADMIN_PORT and ADMIN_NETWORKS are the admin web page's,
-#: LOG_ADDRESSES and LOG_DAYS say what the logs keep.
+#: LOG_ADDRESSES and LOG_DAYS say what the logs keep, PUBLIC_URLS where the
+#: apps reach a server behind a reverse proxy.
 ADMIN_KEYS = ("ADMIN_PORT", "ADMIN_NETWORKS")
 LOG_KEYS = ("LOG_ADDRESSES", "LOG_DAYS")
+URL_KEYS = ("PUBLIC_URLS",)
 SETTING_KEYS = ("HOST", "PORT", "ALLOW_FROM", "CERT", "KEY", *ADMIN_KEYS,
-                *LOG_KEYS)
+                *LOG_KEYS, *URL_KEYS)
 ALLOW_KEY = ENV_PREFIX + "ALLOW_FROM"
 #: What clears the list, typed at the question or given to --allow-from.
 NONE_WORDS = ("-", "none")
@@ -277,7 +286,8 @@ def read_settings(path):
 
 def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None, admin=None):
     """sync.env. ``tls``: (certificate, key) when HTTPS is on. ``admin``:
-    the admin page's and the logs' settings that are set (admin_of)."""
+    the admin page's settings, the logs' and the public addresses that are
+    set (admin_of)."""
     text = ("# SecretSpace sync server -- written by its setup.\n"
             "# Change it by running the setup again.\n"
             f"{prefix}HOST={host}\n"
@@ -291,7 +301,9 @@ def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None, admin=None):
     for keys, comment in (
             (ADMIN_KEYS, "The admin web page (the setup's `admin "
                          "port|networks`)."),
-            (LOG_KEYS, "What the logs keep (the setup's `log`).")):
+            (LOG_KEYS, "What the logs keep (the setup's `log`)."),
+            (URL_KEYS, "Where the apps reach it, behind a reverse proxy (the "
+                       "setup's `public-urls`).")):
         lines = [f"{prefix}{k}={admin[k]}\n" for k in keys
                  if (admin or {}).get(k)]
         if lines:
@@ -300,9 +312,9 @@ def render_env(host, port, allow=(), prefix=ENV_PREFIX, tls=None, admin=None):
 
 
 def admin_of(settings):
-    """The admin page's and the logs' settings in read_settings, to write
-    back."""
-    return {k: settings[k] for k in (*ADMIN_KEYS, *LOG_KEYS)
+    """The admin page's settings, the logs' and the public addresses in
+    read_settings, to write back."""
+    return {k: settings[k] for k in (*ADMIN_KEYS, *LOG_KEYS, *URL_KEYS)
             if settings.get(k)}
 
 
@@ -630,7 +642,9 @@ def task_arguments(config_dir, host, port, prefix=(), tls=None, admin=None):
         *(["--log-addresses", admin["LOG_ADDRESSES"]]
           if admin.get("LOG_ADDRESSES") else []),
         *(["--log-days", str(admin["LOG_DAYS"])]
-          if admin.get("LOG_DAYS") else [])])
+          if admin.get("LOG_DAYS") else []),
+        *(["--public-urls", admin["PUBLIC_URLS"]]
+          if admin.get("PUBLIC_URLS") else [])])
 
 
 def register_task(run, program, arguments):
@@ -2041,6 +2055,52 @@ def cmd_log(args, ask=input, say=print, run=_run):
 
 
 # ---------------------------------------------------------------------------
+# The addresses of a reverse proxy
+# ---------------------------------------------------------------------------
+def cmd_public_urls(args, ask=input, say=print, run=_run):
+    """Where the apps reach a server behind a reverse proxy: shown, or set.
+    From the menu it shows them and asks."""
+    env_path = os.path.join(args.config_dir, "sync.env")
+    settings = read_settings(env_path)
+    if "HOST" not in settings or "PORT" not in settings:
+        sys.exit("Run the setup first: there is no sync.env yet.")
+    old, given = settings.get("PUBLIC_URLS", ""), args.urls
+    if given is None:
+        say(f"Public addresses: {old}." if old else
+            "Public addresses: none. That is right unless there is a reverse "
+            "proxy in front of the server.")
+        if args.command != "menu":
+            return
+        given = ask("Addresses the apps use, e.g. https://pass.example.com, "
+                    "'none' to clear them, or Enter to go back: ").strip()
+        if not given:
+            return
+    try:
+        urls = [] if given.strip().lower() in NONE_WORDS else \
+            secretspace_server.check_public_urls(given)
+    except ValueError as e:
+        sys.exit(f"{e} Nothing changed.")
+    keep = {k: v for k, v in admin_of(settings).items() if k not in URL_KEYS}
+    if urls:
+        keep["PUBLIC_URLS"] = ",".join(urls)
+    if keep == admin_of(settings):
+        say("Nothing changed.")
+        return
+    allow, _ = check_allow(settings.get("ALLOW_FROM"))
+    write_atomic(env_path, render_env(settings["HOST"], settings["PORT"],
+                                      allow or [], tls=tls_of(settings),
+                                      admin=keep).encode())
+    if args.platform != "windows":
+        os.chmod(env_path, 0o644)
+    say(f"Public addresses: {', '.join(urls) or 'none'}.")
+    if any(u.startswith("http:") for u in urls):
+        say("Note: http:// is not encrypted. Use HTTPS on the proxy where "
+            "you can.")
+    say(restart_server(run, args.platform, args.config_dir,
+                       read_settings(env_path), not args.defer_restart))
+
+
+# ---------------------------------------------------------------------------
 # The admin page's privileged helper
 # ---------------------------------------------------------------------------
 HELPER_SERVICE = "secretspace-admin-helper"
@@ -2509,7 +2569,8 @@ MENU = (("Change network, port or allowed addresses", "setup"),
         ("Show the token (sign-up code)", "show-token"),
         ("Turn HTTPS on (a new certificate)", "tls"),
         ("Admin web page (admins, port)", "admin"),
-        ("What the logs keep (addresses, days)", "log"))
+        ("What the logs keep (addresses, days)", "log"),
+        ("Addresses behind a reverse proxy", "public-urls"))
 
 
 def cmd_menu(args, ask=input, say=print, run=_run):
@@ -2555,6 +2616,7 @@ COMMANDS = {"setup": cmd_setup, "new-token": cmd_new_token,
             "show-token": cmd_show_token, "remove": cmd_remove,
             "menu": cmd_menu, "migrate": cmd_migrate, "tls": cmd_tls,
             "admin": cmd_admin, "log": cmd_log,
+            "public-urls": cmd_public_urls,
             "admin-helper": cmd_admin_helper}
 
 
@@ -2664,6 +2726,11 @@ def parse_args(argv):
     log.add_argument("--days", metavar="N",
                      help="remove audit log lines older than N days; 0 = no "
                           "limit")
+    urls = sub.add_parser("public-urls", help="behind a reverse proxy: the "
+                          "addresses the apps use")
+    urls.add_argument("urls", nargs="?", metavar="URLS",
+                      help="e.g. https://pass.example.com, comma-separated; "
+                           "'none' clears them; without it they are shown")
     # The admin page's privileged helper: the system runs it, not a person.
     helper = sub.add_parser("admin-helper")
     helper.add_argument("--socket", help=argparse.SUPPRESS)
@@ -2672,7 +2739,7 @@ def parse_args(argv):
                         allow_from=None, yes=False, dry_run=False, undo=False,
                         root="", action=None, admin_action=None, name=None,
                         store=None, password_stdin=False, add_name=None,
-                        socket=None, addresses=None, days=None,
+                        socket=None, addresses=None, days=None, urls=None,
                         installed=False)
     args = parser.parse_args(argv)
     args.default_dir = args.config_dir is None

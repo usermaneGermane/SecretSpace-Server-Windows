@@ -23,6 +23,7 @@ from test_server_v2_vaults import (bob, create, made, me, wrapped_key)  # noqa: 
 from test_server_v2_sharing import (carol, members, post_rotate,  # noqa: F401
                                     put_member, rotate_body, state, team,
                                     team_up)
+from signed_login import public_of
 import secretspace_server                                           # noqa: E402
 
 PQ_FIELDS = ("mlkem_public", "mldsa_public", "pq_sig", "pq_sig_mldsa")
@@ -94,7 +95,7 @@ def test_pq_keys_can_be_set_and_are_returned_by_me_and_the_lookup(server, alice,
     _, _, found = server.request("GET", "/v2/accounts/ALICE/public-key",
                                  token=session_for(server, bob))
     assert found == {"username": "alice", "public_key": b64(alice.public_key),
-                     "signing_key": "", **keys}
+                     "signing_key": public_of(alice.signing), **keys}
 
 
 def test_the_same_pq_keys_again_are_fine_and_change_nothing(server, alice):
@@ -163,9 +164,7 @@ def test_the_server_token_is_not_a_session_for_pq_keys(server, alice):
 def test_pq_keys_are_kept_beside_the_signing_key(server, alice):
     strip_pq(server, "alice")          # an account from before 5.0
     session = session_for(server, alice)
-    signing = b64(os.urandom(32))
-    server.request("PUT", "/v2/me/signing-key", {"signing_key": signing},
-                   token=session)
+    signing = public_of(alice.signing)
     keys = pq_keys()
     assert put_pq(server, session, keys)[0] == 200
     view = me(server, session)
@@ -177,7 +176,7 @@ def test_pq_keys_are_kept_beside_the_signing_key(server, alice):
 def test_signup_may_carry_pq_keys(server, alice):
     keys = pq_keys()
     dora = Account("dora")
-    assert signup(server, dora, signing_key=b64(os.urandom(32)), **keys)[0] == 201
+    assert signup(server, dora, **keys)[0] == 201
     assert mine(me(server, session_for(server, dora))) == keys
     _, _, found = server.request("GET", "/v2/accounts/dora/public-key",
                                  token=session_for(server, alice))

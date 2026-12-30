@@ -1,0 +1,83 @@
+{
+  "about": "SecretSpace 6.0 login, made by make_login_vectors.py. Seeds and raw keys in hex, everything that is sent as it is sent (standard base64). login_seed = HKDF-SHA256(ikm=stretched, salt=secret_key, info='SecretSpace4 login signature|' + username, 32). 'login' is signed by login_seed's key, 'login key' and 'recover' by signing_seed's. A message is its UTF-8 bytes, with a line feed between the fields and none at the end.",
+  "stretched": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "secret_key": "404142434445464748494a4b4c4d4e4f",
+  "signing_seed": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "signing_key": "zRSzf5VulTGU/3+3Oz2B3MVh1hp1OAlLfD4aZD7l86o=",
+  "keyset": "U1NLNCBub3QgYSByZWFsIGtleXNldA==",
+  "recovery": "U1NLNCBub3QgYSByZWFsIHJlY292ZXJ5IGNvcHk=",
+  "cases": [
+    {
+      "name": "https",
+      "username": "Alice",
+      "nonce": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=",
+      "certificate": "81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99",
+      "origin": "https://pass.example.com:443",
+      "login_seed": "64d4b25659d60b6eaf42ecd3d28f2f2cc07936ad3765cbf8464c40c0a6b622d1",
+      "login_public": "yV5lWGhfucXwaCFYAvt95X60/NqK4CRcsS2eb4ImLck=",
+      "login": {
+        "extra": "-",
+        "message": "SecretSpace 6 login\nAlice\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\n81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99\nhttps://pass.example.com:443\n-",
+        "signature": "34B4MsdHo62ekrB7UZtnD3su2wgPZFf70dFMPqIrVdymllH+FzwiQJdtlYuFjc0sVOATemeNTa5nU2Z/tNokDg=="
+      },
+      "login key": {
+        "extra": "yV5lWGhfucXwaCFYAvt95X60/NqK4CRcsS2eb4ImLck=",
+        "message": "SecretSpace 6 login key\nAlice\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\n81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99\nhttps://pass.example.com:443\nyV5lWGhfucXwaCFYAvt95X60/NqK4CRcsS2eb4ImLck=",
+        "signature": "4VFdX7yzScfG24PNthhTzPY3znd2Ug4+FpkOJmnLneS8GoGQviVi120A3O01/4QYQ4qGIF/VPz0LaAtzycE0Cg=="
+      },
+      "recover": {
+        "extra": "yV5lWGhfucXwaCFYAvt95X60/NqK4CRcsS2eb4ImLck= 4e8236901d789b3980a380018a0e71ed0831b548312c4d569a609bded5700c41 3ca63c2a7c334b929b101cae7f5b65a36d911ef0e71ae2e3bdedc8943d9fe90b",
+        "message": "SecretSpace 6 recover\nAlice\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\n81acd762140fa692a142822d2fbe4dc6f54bcaa501f68ab37e5aeed0bafe4d99\nhttps://pass.example.com:443\nyV5lWGhfucXwaCFYAvt95X60/NqK4CRcsS2eb4ImLck= 4e8236901d789b3980a380018a0e71ed0831b548312c4d569a609bded5700c41 3ca63c2a7c334b929b101cae7f5b65a36d911ef0e71ae2e3bdedc8943d9fe90b",
+        "signature": "7c7NKuMKfBirlvD5KlRmexqIe5JWqTdPrhaIZk81JCIFNU5VYaS6ALTIUwRUHU8mbidJC0PfQT8XBNlzMpUiAA=="
+      }
+    },
+    {
+      "name": "https, ipv6 address, a name with a space",
+      "username": "alice b",
+      "nonce": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=",
+      "certificate": "e7299f2ba625dca719b99439c10a11204a797f41f4761ea1159b7b9f6df7b52b",
+      "origin": "https://[2001:db8::7]:59872",
+      "login_seed": "fc233cbb1f77961ac24c1fd711aba9e11b4a82588618b483bd7bc87daefcb341",
+      "login_public": "XD+EGdTsSwpel7WoMnV576limMwyQim5sRIZt4zxdpQ=",
+      "login": {
+        "extra": "-",
+        "message": "SecretSpace 6 login\nalice b\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\ne7299f2ba625dca719b99439c10a11204a797f41f4761ea1159b7b9f6df7b52b\nhttps://[2001:db8::7]:59872\n-",
+        "signature": "s6uO6wsouaX6qs0XsXyXLrjDqrUGUS6LFpIX55juX4F/hcZ4j+MUDHA03w2ObVHawhiZgyD6tnFfzOcezZafBw=="
+      },
+      "login key": {
+        "extra": "XD+EGdTsSwpel7WoMnV576limMwyQim5sRIZt4zxdpQ=",
+        "message": "SecretSpace 6 login key\nalice b\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\ne7299f2ba625dca719b99439c10a11204a797f41f4761ea1159b7b9f6df7b52b\nhttps://[2001:db8::7]:59872\nXD+EGdTsSwpel7WoMnV576limMwyQim5sRIZt4zxdpQ=",
+        "signature": "kmTg/fIAScp0+qyRhxruQwfapoXZ3dJyNfrHqXcvFCx1aincd3YzyLjXlGrrclsu0I/INNPDUDRPZKmLoMdxDQ=="
+      },
+      "recover": {
+        "extra": "XD+EGdTsSwpel7WoMnV576limMwyQim5sRIZt4zxdpQ= 4e8236901d789b3980a380018a0e71ed0831b548312c4d569a609bded5700c41 3ca63c2a7c334b929b101cae7f5b65a36d911ef0e71ae2e3bdedc8943d9fe90b",
+        "message": "SecretSpace 6 recover\nalice b\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\ne7299f2ba625dca719b99439c10a11204a797f41f4761ea1159b7b9f6df7b52b\nhttps://[2001:db8::7]:59872\nXD+EGdTsSwpel7WoMnV576limMwyQim5sRIZt4zxdpQ= 4e8236901d789b3980a380018a0e71ed0831b548312c4d569a609bded5700c41 3ca63c2a7c334b929b101cae7f5b65a36d911ef0e71ae2e3bdedc8943d9fe90b",
+        "signature": "ILmMuB/3QuJXl9mzbFbPxHwadvH4XwHXE1ezJhml+kUNrAP2ZT1fWGi78dWtCm0rsPQDunDbCRTQf31VMRq/Cg=="
+      }
+    },
+    {
+      "name": "plain http",
+      "username": "alice",
+      "nonce": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=",
+      "certificate": "-",
+      "origin": "http://192.0.2.10:8787",
+      "login_seed": "1b2ce5d56124eb1dcdd4809855852b140e323b081e618e793a4bc538929b6668",
+      "login_public": "EowqGal7etsenjsptSSdnsZFmae1ZkQwkj0JTmpdgRg=",
+      "login": {
+        "extra": "-",
+        "message": "SecretSpace 6 login\nalice\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\n-\nhttp://192.0.2.10:8787\n-",
+        "signature": "BQp4OyE9Kdp+2z0wW0AWSrH90tWfsHSAlowO0ocFLySe16MwcGEX3w7ifSrobfX8dXVOapK1JcgLtfuMuc/LAw=="
+      },
+      "login key": {
+        "extra": "EowqGal7etsenjsptSSdnsZFmae1ZkQwkj0JTmpdgRg=",
+        "message": "SecretSpace 6 login key\nalice\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\n-\nhttp://192.0.2.10:8787\nEowqGal7etsenjsptSSdnsZFmae1ZkQwkj0JTmpdgRg=",
+        "signature": "9AeiWT6ixmDA7DZe/7REDa7twZeJz6A0eb8hVK0gYQEgoY2FbUshzA+UBIFX8xAhzBfT/bHda6LpXXTuOBjbCw=="
+      },
+      "recover": {
+        "extra": "EowqGal7etsenjsptSSdnsZFmae1ZkQwkj0JTmpdgRg= 4e8236901d789b3980a380018a0e71ed0831b548312c4d569a609bded5700c41 3ca63c2a7c334b929b101cae7f5b65a36d911ef0e71ae2e3bdedc8943d9fe90b",
+        "message": "SecretSpace 6 recover\nalice\nEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkc=\n-\nhttp://192.0.2.10:8787\nEowqGal7etsenjsptSSdnsZFmae1ZkQwkj0JTmpdgRg= 4e8236901d789b3980a380018a0e71ed0831b548312c4d569a609bded5700c41 3ca63c2a7c334b929b101cae7f5b65a36d911ef0e71ae2e3bdedc8943d9fe90b",
+        "signature": "I4+4C1ge6CgtTqnit0ekXeXdwTMGlr/EOivpB5gzYoJF67+h3N3lhWma6snYmf7xc80902OB3MuM9esmOCZ3Cg=="
+      }
+    }
+  ]
+}

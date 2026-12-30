@@ -77,7 +77,7 @@ The sync server for Windows, in Python with the standard library only. You need
 Windows and Python 3.12 or 3.13 (the versions CI tests).
 
 ```
-pip install -r requirements-dev.txt      # only pytest
+pip install -r requirements-dev.txt      # pytest and cryptography
 python -m pytest -q                      # the tests (tests, builder/tests)
 py builder\build.py                      # build the installer (needs PyInstaller and Inno Setup 6)
 ```

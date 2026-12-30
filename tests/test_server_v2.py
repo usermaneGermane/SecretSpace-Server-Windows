@@ -1,8 +1,7 @@
 """
 API v2 over HTTP: SecretSpace 3 accounts, sessions and per-vault blobs.
 
-The server cannot decrypt anything, so these tests need no cryptography:
-keysets and vaults are byte strings shaped like the client's (the right
+The server cannot decrypt anything, so keysets and vaults are byte strings shaped like the client's (the right
 magic and header, random "ciphertext"). The client's own tests check the
 real thing end to end against a copy of this server.
 """
@@ -16,6 +15,8 @@ import pytest
 
 # First: it puts server/ on the path, and brings the running-server fixture.
 from test_server_http import TOKEN, server  # noqa: F401  (fixture)
+from signed_login import (key_from, keyset_body, login_body, login_pair,
+                          public_of)
 import secretspace_server                                           # noqa: E402
 
 
@@ -85,6 +86,16 @@ def strip_pq(server, name: str) -> None:
         json.dump(record, f)
 
 
+def edit_account(server, name: str, **changes) -> None:
+    """Change what the server stores of an account; None takes a field out."""
+    path = account_path(server, name)
+    with open(path, encoding="utf-8") as f:
+        record = json.load(f)
+    record.update(changes)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in record.items() if v is not None}, f)
+
+
 def vault_blob(vault_id: str, generation: int = 0) -> str:
     """Shaped like account_crypto.encrypt_vault."""
     header = struct.pack(">4sB16sI", b"PMV3", 1, bytes.fromhex(vault_id),
@@ -103,6 +114,7 @@ class Account:
         self.recovery = keyset_blob(bytes(16), kdf=0, memory_kib=0, passes=0,
                                     lanes=0)
         self.public_key = os.urandom(32)
+        self.signing = key_from(os.urandom(32))
         self.vault = os.urandom(16).hex()
         self.pq = pq_fields()
 
@@ -111,6 +123,8 @@ class Account:
         body = {"username": self.username, "login_key": b64(self.login_key),
                 "keyset": self.keyset, "recovery": self.recovery,
                 "public_key": b64(self.public_key),
+                "signing_key": public_of(self.signing),
+                "login_public": public_of(login_pair(self.login_key)),
                 "personal_vault": self.vault, **self.pq}
         body.update(changes)
         return {k: v for k, v in body.items() if v is not None}
@@ -122,9 +136,9 @@ def signup(server, account, token=TOKEN, **changes):
 
 
 def login(server, account, login_key=None, username=None):
-    return server.request("POST", "/v2/login", {
-        "username": username or account.username,
-        "login_key": b64(login_key or account.login_key)}, token=None)
+    return server.request("POST", "/v2/login", login_body(
+        server, username or account.username, login_key or account.login_key),
+        token=None)
 
 
 def session_for(server, account) -> str:
@@ -220,6 +234,12 @@ def test_a_name_is_taken_whatever_its_case(server, alice, name):
     ({"recovery": keyset_blob(kdf=1)}, "swapped"),
     ({"keyset": b64(b"PMV2" + os.urandom(80))}, "keyset"),
     ({"public_key": b64(os.urandom(31))}, "public key"),
+    ({"signing_key": None}, "signing key is missing"),
+    ({"signing_key": b64(os.urandom(31))}, "signing key"),
+    ({"signing_key": b64(b"\xff" * 32)}, "signing key is not a public key"),
+    ({"login_public": None}, "login's public key is missing"),
+    ({"login_public": b64(os.urandom(33))}, "login's public key"),
+    ({"login_public": b64(bytes(32))}, "not a public key"),
     ({"personal_vault": "not-hex"}, "vault id"),
     ({"personal_vault": "AB" * 16}, "vault id"),
 ])
@@ -407,8 +427,8 @@ def test_a_new_password_replaces_the_login_and_ends_other_sessions(server, alice
     other_device = session_for(server, alice)
     new_key, new_salt = os.urandom(32), os.urandom(16)
     new_keyset = keyset_blob(new_salt)
-    status, _, _ = server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(new_key), "keyset": new_keyset}, token=this_device)
+    status, _, _ = server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, new_key, new_keyset), token=this_device)
     assert status == 200
 
     assert login(server, alice)[0] == 401                     # old password
@@ -424,9 +444,8 @@ def test_a_new_password_replaces_the_login_and_ends_other_sessions(server, alice
 
 def test_a_new_password_must_come_with_a_real_keyset(server, alice):
     session = session_for(server, alice)
-    status, _, _ = server.request("PUT", "/v2/me/keyset", {
-        "login_key": b64(os.urandom(32)), "keyset": keyset_blob(kdf=0)},
-        token=session)
+    status, _, _ = server.request("PUT", "/v2/me/keyset", keyset_body(
+        server, alice, os.urandom(32), keyset_blob(kdf=0)), token=session)
     assert status == 400
     assert login(server, alice)[0] == 200                     # unchanged
 
