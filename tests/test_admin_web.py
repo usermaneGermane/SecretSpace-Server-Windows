@@ -2398,7 +2398,9 @@ def test_vault_rows_show_owner_members_size_and_change(admin, alice, bob):
     assert re.fullmatch(r"<b>alice</b> · shared with bob \(reader\) · \d+ KB · "
                         r"(changed <time [^>]+>[^<]+</time>|never changed)",
                         meta), meta
-    assert "Gen 0" not in card and "revision" not in card and "PQ" not in card
+    # The form token is random and can hold any letters, "PQ" too.
+    words = re.sub(r'name="csrf" value="[^"]*"', "", card)
+    assert "Gen 0" not in words and "revision" not in words and "PQ" not in words
     assert 'class="badge' not in card               # all post-quantum
     # Label... on the row; Remove a member... and Delete vault... in its menu.
     assert '<summary class="btn">Label…</summary>' in card
