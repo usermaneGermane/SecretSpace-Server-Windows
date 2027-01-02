@@ -100,9 +100,11 @@ def log_safe(text) -> str:
 
 
 def logged_request(line: str) -> str:
-    """A request line for the access log: no query string, and nothing that
-    could end the quotes it stands in."""
+    """A request line for the access log: no query string, of a device's
+    number only the start, and nothing that could end the quotes it stands
+    in."""
     line = re.sub(r"\?\S*", "", line, count=1)
+    line = re.sub(r"(/me/+devices/+[^/\s]{8})[^/\s]+", r"\1...", line)
     if len(line) > LOG_REQUEST_MAX:
         line = line[:LOG_REQUEST_MAX] + "..."
     return log_safe(line.replace("\\", "\\\\").replace('"', "\\x22"))
@@ -737,6 +739,9 @@ _admin_scrypt_slots = threading.BoundedSemaphore(ADMIN_SCRYPT_AT_ONCE)
 #: reverse proxy here would make everyone one address.
 ADDRESS_LOOKUPS = (120, 12)
 ADDRESS_FAILURES = (300, 20)
+#: The same for a device that asks whether it was removed (6.1.0), counted
+#: apart: an app asks at every start, before anyone unlocks it.
+ADDRESS_DEVICE_ASKS = (120, 12)
 #: Addresses counted at once; the one quiet for longest makes room.
 MAX_ADDRESSES_COUNTED = 10000
 TOO_MANY_FROM_ADDRESS = ("Too many attempts from this address. Wait a minute, "
@@ -755,6 +760,23 @@ ROLES_THAT_WRITE = ("owner", "editor")
 #: without end.
 MAX_MEMBERS_PER_VAULT = 50
 MAX_VAULTS_LISTED = 200
+
+#: A device's number: 16 random bytes that an app makes for one account on
+#: one device (6.1.0, "My devices"). It says which device it is and proves
+#: nothing. fullmatch, as VALID_USER.
+DEVICE_ID = re.compile(r"[0-9a-f]{32}")
+#: Devices an account's list holds, and removed ones it remembers.
+MAX_DEVICES = 50
+MAX_REMOVED_DEVICES = 500
+#: What a device says about itself is sealed by the apps: base64 of a nonce,
+#: the text and a tag, at most this long.
+MAX_DEVICE_NAME = 400
+MAX_DEVICE_ABOUT = 600
+MIN_SEALED_TEXT = 12 + 1 + 16
+#: A question about a device is answered after this long at the earliest, so
+#: that the time it took does not say whether the name has an account.
+DEVICE_ASK_SECONDS = 0.05
+_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 #: The server's own record of what happened (who logged in, who uploaded,
 #: who was added or removed): one JSON object per line, only ever appended.
@@ -918,10 +940,22 @@ class V2Error(Exception):
 
     #: Said before for the same pause: not for the log again.
     repeated = False
+    #: What the answer holds besides the message.
+    more = {}
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+class DeviceRemoved(V2Error):
+    """A login of a device that was removed from the account. ``order`` is
+    what tells the device so, signed by the account."""
+
+    def __init__(self, order: dict):
+        super().__init__(410, "This device was removed from the account. The "
+                              "account is still on this server.")
+        self.more = {"removed": order}
 
 
 def _unb64(text, what: str, length: int = None) -> bytes:
@@ -963,6 +997,50 @@ def _public_key(value, what: str) -> str:
     if not ed25519_key_ok(raw):
         raise V2Error(400, f"{what} is not a public key.")
     return _b64(raw)
+
+
+def _device_id(value) -> str:
+    """A device's number in a request, or V2Error."""
+    if not isinstance(value, str) or not DEVICE_ID.fullmatch(value):
+        raise V2Error(400, "The device's number is not valid.")
+    return value
+
+
+def short_device(device: str) -> str:
+    """A device's number as logs hold it: never all of it."""
+    return device[:8]
+
+
+def _sealed_text(body: dict, field: str, longest: int) -> str:
+    """A device's sealed ``field`` as it is stored, "" when none came. Only
+    its form can be checked here."""
+    value = body.get(field)
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > longest:
+        raise V2Error(400, f"The device's {field} is not valid.")
+    raw = _unb64(value, f"The device's {field}")
+    if len(raw) < MIN_SEALED_TEXT:
+        raise V2Error(400, f"The device's {field} is not valid.")
+    return _b64(raw)
+
+
+def _request_time(value, what: str) -> str:
+    """A time in a request, written exactly as utc_now() writes it."""
+    try:
+        if _TIME.fullmatch(value):
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+            return value
+    except (TypeError, ValueError):
+        pass
+    raise V2Error(400, f"{what} is not valid.")
+
+
+def removal_message(username: str, device: str, removed_at: str) -> bytes:
+    """What the account's signing key signs to remove a device. The device
+    checks it too, before it deletes anything."""
+    return "\n".join(("SecretSpace 6 remove device", username, device,
+                      removed_at)).encode("utf-8")
 
 
 def _text_hash(sealed: str) -> str:
@@ -1156,6 +1234,11 @@ class AccountStore:
         self.names = NameLimit(*NAME_FAILURES)
         self.challenges = Challenges()
         self.asked = AddressLimit(*ADDRESS_LOOKUPS)
+        self.device_asks = AddressLimit(*ADDRESS_DEVICE_ASKS)
+        # Refused logins of a removed device: one line in the log a minute.
+        self._removed_said = NameLimit(1, 1)
+        # Names whose devices file was said to be damaged.
+        self._devices_said = set()
         # (username (lower), counted_address) -> [[times], pause logged]
         self._failures = collections.OrderedDict()
         # username (lower) -> the addresses it logged in from, newest last
@@ -1168,6 +1251,10 @@ class AccountStore:
         # One file per name regardless of case: "Alice" and "alice" are one
         # account, as they are one folder on Windows.
         return os.path.join(self.root, "accounts", username.lower() + ".json")
+
+    def _devices_path(self, username: str) -> str:
+        """Named as the account's file is."""
+        return os.path.join(self.root, "devices", username.lower() + ".json")
 
     def _members_path(self, vault_id: str) -> str:
         return os.path.join(self.vaults.root, vault_id, "members.json")
@@ -1497,12 +1584,19 @@ class AccountStore:
         An account from before 6.0 has no key to check the signature with
         yet: its Login Key alone opens a session that can only hand that key
         in (ENROL_ROUTES), and that takes the account's signing key.
+
+        ``device`` (6.1.0) is the device's number. A removed one is told so
+        whatever its password, which is often an old one, and before its try
+        is counted.
         """
         username = body.get("username")
         if not isinstance(username, str) or not valid_username(username):
             raise V2Error(400, "Not a valid username.")
+        device = body.get("device")
+        device = "" if device is None else _device_id(device)
         login_key = _unb64(body.get("login_key"), "The login key", LOGIN_KEY_LEN)
         claim = Claim(body)
+        self._refuse_removed(username, device)
         self.challenges.check(claim.nonce)
         self._count_try(username, address)
         record = self.account(username)
@@ -1517,9 +1611,10 @@ class AccountStore:
         token = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii").rstrip("=")
         try:
             with _lock:
-                # The check above took a while: the password may have been
-                # changed (which ends every session) or the account turned
-                # off since.
+                # The check above took a while: the device may have been
+                # removed, the password changed (which ends every session) or
+                # the account turned off since.
+                self._refuse_removed(username, device)
                 now = self.account(username) if ok and (signed or enrol) \
                     else None
                 if not self._unchanged(now, record, "login", "login_public",
@@ -1529,8 +1624,11 @@ class AccountStore:
                 if not enrol:
                     claim.check_server(here)
                 self.challenges.use(claim.nonce)
+                if not enrol:
+                    self._note_login(username, device, address)
                 self._write_session(token, username,
-                                    time.time() + SESSION_SECONDS, enrol)
+                                    time.time() + SESSION_SECONDS, enrol,
+                                    device)
         except V2Error as e:
             if e.status != 401:
                 self._try_forgiven(username, address)
@@ -1547,9 +1645,9 @@ class AccountStore:
         return os.path.join(self.root, "sessions", name + ".json")
 
     def _write_session(self, token: str, username: str, expires: float,
-                       enrol: bool) -> None:
+                       enrol: bool, device: str = "") -> None:
         self._write_json(self._session_path(token), {
-            "username": username, "expires": expires,
+            "username": username, "expires": expires, "device": device,
             "login": "enrol" if enrol else "signed"})
 
     def session(self, token: str):
@@ -1575,12 +1673,21 @@ class AccountStore:
         session = self.session(token)
         return session[0] if session else None
 
+    def session_device(self, token: str) -> str:
+        """The number of the device that opened a session, "" when it did not
+        say (an app older than 6.1.0) or the session has ended."""
+        try:
+            session = self._read_json(self._session_path(token)) or {}
+        except (OSError, ValueError):
+            session = {}
+        return str(session.get("device") or "")
+
     def still_allowed(self, token: str, username: str) -> None:
         """
         For a change, inside _lock: is this session still the user's? A
         request is checked when it arrives, but its body can take its time,
-        and a login ended meanwhile (a new password, a disabled account) must
-        not change anything any more.
+        and a login ended meanwhile (a new password, a disabled account, a
+        removed device) must not change anything any more.
         """
         if self.session_user(token) != username:
             raise V2Error(401, "Not logged in, or the login has expired.")
@@ -1608,10 +1715,26 @@ class AccountStore:
         except OSError:
             pass
 
+    @staticmethod
+    def _end_session_file(path: str) -> None:
+        """Remove a session that must end now. Windows does not remove a file
+        while a request of that session reads it, which takes no time: try
+        again, or the session would live on."""
+        for _ in range(50):
+            try:
+                os.remove(path)
+                return
+            except PermissionError:
+                time.sleep(0.01)
+            except OSError:
+                return
+
     def _drop_expired_sessions(self, keep_user: str = None, keep_token: str = None,
-                               user_to_end: str = None) -> None:
+                               user_to_end: str = None,
+                               device_to_end: str = None) -> None:
         """Remove expired sessions; with ``user_to_end``, also every session
-        of that user except ``keep_token``'s."""
+        of that user except ``keep_token``'s, or with ``device_to_end`` only
+        those of this device of the user."""
         folder = os.path.join(self.root, "sessions")
         keep = os.path.basename(self._session_path(keep_token)) if keep_token else None
         now = time.time()
@@ -1626,12 +1749,268 @@ class AccountStore:
             except (OSError, ValueError):
                 session = {}
             ending = (user_to_end is not None and name != keep
-                      and session.get("username") == user_to_end)
-            if ending or session.get("expires", 0) < now:
+                      and session.get("username") == user_to_end
+                      and device_to_end in (None, session.get("device")))
+            if ending:
+                self._end_session_file(path)
+            elif session.get("expires", 0) < now:
                 try:
                     os.remove(path)
                 except OSError:
                     pass
+
+    # -- the account's devices (6.1.0) ----------------------------------------
+    #
+    # <store>/_v2/devices/<name>.json: {"live": [...], "removed": [...],
+    # "older_app_at": when an app older than 6.1.0 last logged in}. Live ones
+    # are in the order of their last login and removed ones in the order they
+    # were removed here, so what has to make room does not hang on a clock.
+    # Read and written inside _lock only. Names and types are sealed by the
+    # apps; the removal order is signed by the account, so this server cannot
+    # make one up.
+
+    LIVE_FIELDS = ("device", "added", "last_login", "last_sync", "name",
+                   "about")
+    REMOVED_FIELDS = ("device", "added", "last_sync", "name", "about",
+                      "removed_at", "signature", "done_at")
+
+    @classmethod
+    def _devices_good(cls, data) -> bool:
+        """Is this what _write_devices wrote?"""
+        return isinstance(data, dict) and \
+            isinstance(data.get("older_app_at"), str) and all(
+                isinstance(data.get(kind), list) and all(
+                    isinstance(one, dict) and
+                    all(isinstance(one.get(f), str) for f in fields) and
+                    DEVICE_ID.fullmatch(one["device"])
+                    for one in data[kind])
+                for kind, fields in (("live", cls.LIVE_FIELDS),
+                                     ("removed", cls.REMOVED_FIELDS)))
+
+    def _devices_trouble(self, username: str, what: str) -> None:
+        """One line in the log, until the file is good again."""
+        if username.lower() not in self._devices_said:
+            self._devices_said.add(username.lower())
+            sys.stderr.write(log_safe(
+                f"The device list {self._devices_path(username)} {what}. "
+                "Logins and syncing go on without it.") + "\n")
+            sys.stderr.flush()
+
+    def _devices(self, username: str) -> dict:
+        """The account's devices. No file: none yet. One that cannot be read
+        is V2Error 503 and stays as it is: an empty list written over it
+        would let every removed device in again for good."""
+        try:
+            with open(self._devices_path(username), "rb") as f:
+                data = json.loads(f.read().decode("utf-8"))
+        except FileNotFoundError:
+            return {"live": [], "removed": [], "older_app_at": ""}
+        except (OSError, ValueError, RecursionError):
+            data = None
+        if not self._devices_good(data):
+            self._devices_trouble(username, "cannot be read")
+            raise V2Error(503, "The list of this account's devices cannot be "
+                               "read on the server. Syncing still works. Ask "
+                               "the server's admin to look at its log.")
+        self._devices_said.discard(username.lower())
+        return data
+
+    def _write_devices(self, username: str, devices: dict) -> None:
+        try:
+            self._write_json(self._devices_path(username), devices)
+        except OSError as e:
+            self._devices_trouble(username, f"cannot be written ({e.strerror})")
+            raise V2Error(500, "Could not store the list of this account's "
+                               "devices.") from None
+
+    @staticmethod
+    def _device(entries: list, device: str):
+        """The entry of this device, or None."""
+        return next((one for one in entries if one["device"] == device), None)
+
+    def removal_order(self, username: str, device: str):
+        """What was signed when this device was removed from the account;
+        None for a live or unknown number, no such account, and a list that
+        cannot be read: nobody is told to delete anything for that."""
+        with _lock:
+            try:
+                found = self._device(self._devices(username)["removed"], device)
+            except V2Error:
+                found = None
+            if self.account(username) is None or found is None:
+                return None
+            return {f: found[f] for f in ("device", "removed_at", "signature")}
+
+    def _refuse_removed(self, username: str, device: str) -> None:
+        """For a login: DeviceRemoved when its device was removed."""
+        order = self.removal_order(username, device) if device else None
+        if order is not None:
+            error = DeviceRemoved(order)
+            error.repeated = not self._removed_said.take(device)
+            raise error
+
+    def _note_login(self, username: str, device: str, address: str) -> None:
+        """Inside the lock: a right, full login of this device ("": of an app
+        that does not say). Never in the way of the login."""
+        new = False
+        try:
+            devices = self._devices(username)
+            live, now = devices["live"], utc_now()
+            if device:
+                entry = self._device(live, device)
+                new = entry is None
+                if new:
+                    entry = {**dict.fromkeys(self.LIVE_FIELDS, ""),
+                             "device": device, "added": now}
+                else:
+                    live.remove(entry)
+                entry["last_login"] = now
+                live.append(entry)
+                del live[:-MAX_DEVICES]
+            else:
+                devices["older_app_at"] = now
+            self._write_devices(username, devices)
+        except V2Error:                     # _devices_trouble has said it
+            return
+        if new:
+            self.audit(None, "device_added", username, address,
+                       device=short_device(device))
+
+    def my_devices(self, username: str, device: str) -> dict:
+        """The list as the account's own devices see it; ``device`` is the
+        one that asks."""
+        with _lock:
+            devices = self._devices(username)
+        return {"this": device,
+                "devices": [
+                    {f: one[f] for f in self.LIVE_FIELDS} for one in
+                    sorted(devices["live"],
+                           key=lambda one: (one["added"], one["device"]))],
+                "removed": [
+                    {f: one[f] for f in self.REMOVED_FIELDS if f != "signature"}
+                    for one in devices["removed"][::-1]],
+                "older_app_at": devices["older_app_at"]}
+
+    def update_device(self, username: str, device: str, body: dict) -> dict:
+        """What a device says about itself after a sync. Its name only the
+        first time: from then on it is renamed in the list (rename_device),
+        by any device."""
+        name = _sealed_text(body, "name", MAX_DEVICE_NAME)
+        about = _sealed_text(body, "about", MAX_DEVICE_ABOUT)
+        synced = body.get("synced", False)
+        if not isinstance(synced, bool):
+            raise V2Error(400, "\"synced\" is true or left out.")
+        if not device:
+            raise V2Error(409, "This login did not say which device it is. "
+                               "Log in again with SecretSpace 6.1.0 or newer.")
+        with _lock:
+            devices = self._devices(username)
+            entry = self._device(devices["live"], device)
+            if entry is None:
+                raise V2Error(409, "This device is not in the account's list "
+                                   "any more. Log in again.")
+            before = dict(entry)
+            entry["name"] = entry["name"] or name
+            entry["about"] = about or entry["about"]
+            if synced:
+                entry["last_sync"] = utc_now()
+            if entry != before:
+                self._write_devices(username, devices)
+            return {"name": entry["name"]}
+
+    def rename_device(self, username: str, device: str, body: dict) -> dict:
+        name = _sealed_text(body, "name", MAX_DEVICE_NAME)
+        if not name:
+            raise V2Error(400, "The device's name is missing.")
+        with _lock:
+            devices = self._devices(username)
+            entry = self._device(devices["live"], device)
+            if entry is None:
+                raise V2Error(404, "No such device.")
+            if entry["name"] != name:
+                entry["name"] = name
+                self._write_devices(username, devices)
+        return {"name": name}
+
+    def checked_removal(self, username: str, device: str, own: str,
+                        body: dict) -> dict:
+        """The order to remove ``device``, from a request of the device
+        ``own``. Done before the lock, as a signature takes a moment; whether
+        it was right ("good") is said by remove_device, after whether there
+        is such a device."""
+        removed_at = _request_time(body.get("removed_at"),
+                                   "The time of the removal")
+        signature = _unb64(body.get("signature"), "The signature", 64)
+        if device == own:
+            raise V2Error(400, "This is the device you are using. Log out of "
+                               "it instead.")
+        key = (self.account(username) or {}).get("signing_key", "")
+        good = bool(key) and ed25519_verify(
+            base64.b64decode(key),
+            removal_message(username, device, removed_at), signature)
+        return {"removed_at": removed_at, "signature": _b64(signature),
+                "good": good}
+
+    def remove_device(self, username: str, device: str, order: dict,
+                      address: str = "") -> None:
+        """
+        Refuse this device from now on and keep the order for it. Its
+        sessions end in the same lock, and with them every change it has
+        under way (still_allowed). Removing it again changes nothing.
+        """
+        with _lock:
+            devices = self._devices(username)
+            removed = devices["removed"]
+            if self._device(removed, device) is None:
+                entry = self._device(devices["live"], device)
+                if entry is None:
+                    raise V2Error(404, "No such device.")
+                if not order["good"]:
+                    raise V2Error(403, "The account's signature is missing or "
+                                       "wrong. Nothing was changed.")
+                devices["live"].remove(entry)
+                removed.append({
+                    **{f: entry[f] for f in ("device", "added", "last_sync",
+                                             "name", "about")},
+                    "removed_at": order["removed_at"],
+                    "signature": order["signature"], "done_at": ""})
+                while len(removed) > MAX_REMOVED_DEVICES:
+                    # One that obeyed no longer needs its order.
+                    removed.remove(next((one for one in removed
+                                         if one["done_at"]), removed[0]))
+                self._write_devices(username, devices)
+                self.audit(None, "device_removed", username, address,
+                           device=short_device(device))
+            self._drop_expired_sessions(user_to_end=username,
+                                        device_to_end=device)
+
+    def device_wiped(self, username: str, device: str,
+                     address: str = "") -> None:
+        """A removed device says that it deleted the account from itself:
+        noted once. Anything else changes nothing and is not told so."""
+        with _lock:
+            if self.removal_order(username, device) is None:
+                return
+            try:
+                devices = self._devices(username)
+                entry = self._device(devices["removed"], device)
+                if entry["done_at"]:
+                    return
+                entry["done_at"] = utc_now()
+                self._write_devices(username, devices)
+            except V2Error:                 # _devices_trouble has said it
+                return
+            self.audit(None, "device_wiped", username, address,
+                       device=short_device(device))
+
+    def forget_device(self, username: str, device: str) -> None:
+        """Logged out on the device itself: it leaves the list."""
+        with _lock:
+            devices = self._devices(username)
+            entry = self._device(devices["live"], device)
+            if entry is not None:
+                devices["live"].remove(entry)
+                self._write_devices(username, devices)
 
     # -- the account itself -------------------------------------------------
     def _vault_view(self, username: str, vault_id: str):
@@ -1731,16 +2110,18 @@ class AccountStore:
         record.update({"signing_key": vouched["signing_key"],
                        "login_public": vouched["login_public"]})
 
-    def _session_signed(self, token: str) -> None:
+    def _session_signed(self, token: str, address: str = "") -> None:
         """This session may do everything now: its device has shown that it
         holds the account's keys."""
         session = self._read_json(self._session_path(token)) if token else None
         if session and session.get("login") == "enrol":
+            device = str(session.get("device") or "")
+            self._note_login(session["username"], device, address)
             self._write_session(token, session["username"], session["expires"],
-                                False)
+                                False, device)
 
     def set_login_public(self, username: str, vouched: dict,
-                         token: str) -> bool:
+                         token: str, address: str = "") -> bool:
         """
         The login's public key of an account from before 6.0. Once: another
         one comes only with the password it belongs to (change_keyset), so a
@@ -1755,11 +2136,11 @@ class AccountStore:
                                    "another device. Log in again.")
             self._take_vouched(record, vouched)
             self._write_json(self._account_path(username), record)
-            self._session_signed(token)
+            self._session_signed(token, address)
         return not had
 
     def change_keyset(self, username: str, body: dict, keep_token: str,
-                      vouched: dict) -> bool:
+                      vouched: dict, address: str = "") -> bool:
         """
         A new master password: the same keys under a new seal, and the Login
         Key and the login's public key (``vouched``) that go with it. Every
@@ -1791,7 +2172,7 @@ class AccountStore:
             self._write_json(self._account_path(username), record)
             self._drop_expired_sessions(user_to_end=username,
                                         keep_token=keep_token)
-            self._session_signed(keep_token)
+            self._session_signed(keep_token, address)
         return new_format > had
 
     def set_signing_key(self, username: str, body: dict) -> None:
@@ -2575,10 +2956,11 @@ class AccountStore:
 
     def delete_account(self, name: str) -> dict:
         """
-        An admin deletes an account: its personal vault, its sessions, and its
-        place in every shared vault. A vault it was the only member of goes
-        (moved to <store>/_v2/deleted, as a deleted vault is). Refused while it
-        is the only owner of a vault that has other members.
+        An admin deletes an account: its personal vault, its sessions, its
+        list of devices, and its place in every shared vault. A vault it was
+        the only member of goes (moved to <store>/_v2/deleted, as a deleted
+        vault is). Refused while it is the only owner of a vault that has
+        other members.
         """
         with _lock:
             record = self.account(name)
@@ -2616,6 +2998,11 @@ class AccountStore:
                         os.path.isdir(os.path.join(self.vaults.root, vault_id)):
                     os.replace(os.path.join(self.vaults.root, vault_id),
                                os.path.join(graveyard, f"{vault_id}-{stamp}"))
+            # Before the account's file: a new account of that name must not
+            # find this one's devices.
+            if os.path.exists(self._devices_path(name)):
+                os.replace(self._devices_path(name), os.path.join(
+                    graveyard, f"devices-{name.lower()}-{stamp}.json"))
             os.replace(self._account_path(name),
                        os.path.join(graveyard, f"account-{name.lower()}-{stamp}.json"))
             self._drop_expired_sessions(user_to_end=name)
@@ -2992,6 +3379,8 @@ class Handler(TimedHandler):
             # "login-sig" = a login, a new password and a recovery carry a
             # signature for this server (GET /v2/challenge, PUT
             # /v2/me/login-key), apps 6.0.0 or newer (6.0.0).
+            # "devices" = an account's list of devices, and removing one
+            # (``device`` at login, /v2/me/devices, /v2/device-status) (6.1.0).
             # "admin_port" (not a feature: a field) = the port the admin web
             # page runs on, 0 when it is off or could not start (5.1.6). An
             # app links to https://<host>[:port]/admin from it, without
@@ -3004,7 +3393,8 @@ class Handler(TimedHandler):
                                                  "recovery", "signed-keys",
                                                  "format-2", "admin", "pq1",
                                                  "pq2", "pq-only",
-                                                 "admin-web", "login-sig"],
+                                                 "admin-web", "login-sig",
+                                                 "devices"],
                                     "admin_port": int(getattr(
                                         self.server, "admin_port", 0) or 0)})
         if self._refused():
@@ -3182,7 +3572,7 @@ class Handler(TimedHandler):
         try:
             return self._v2_route(method, parts)
         except V2Error as e:
-            return self._error(e.status, str(e))
+            return self._send(e.status, {"error": str(e), **e.more})
 
     def _within(self, limit: AddressLimit) -> None:
         """Count one try of this address against ``limit``; 429 when it has
@@ -3208,7 +3598,8 @@ class Handler(TimedHandler):
         except V2Error as e:
             if e.status == 429:             # the name's own pause
                 accounts.tries.give_back(address, 1 - PAUSED_TRY_COST)
-            elif e.status == 421:           # right, but by an unknown address
+            elif e.status in (410, 421):    # a removed device; or right, but
+                                            # by an unknown address
                 accounts.tries.give_back(address)
             if not e.repeated:
                 accounts.audit(None, failed, tried, address, status=e.status)
@@ -3238,6 +3629,24 @@ class Handler(TimedHandler):
             reply = self._open_try(accounts.login, "login_failed", address)
             accounts.audit(None, "login", reply["username"], address)
             return self._send(200, reply)
+        if method == "POST" and len(parts) == 1 and \
+                parts[0] in ("device-status", "device-removed"):
+            # A removed device asks without a login: its password is often an
+            # old one. The answer is the same for a live number, an unknown
+            # one and a name nobody has.
+            self._within(accounts.device_asks)
+            body = self._read_body(OPEN_BODY_MAX)
+            began = time.monotonic()
+            name, device = body.get("username"), _device_id(body.get("device"))
+            if not isinstance(name, str) or not valid_username(name):
+                raise V2Error(400, "Not a valid username.")
+            if parts[0] == "device-status":
+                answer = {"removed": accounts.removal_order(name, device)}
+            else:
+                accounts.device_wiped(name, device, address)
+                answer = {}
+            time.sleep(max(0.0, began + DEVICE_ASK_SECONDS - time.monotonic()))
+            return self._send(200, answer)
         if route == ("GET", "recovery", 2):
             self._within(accounts.lookups)
             return self._send(200, accounts.recovery_copy(parts[1]))
@@ -3291,6 +3700,10 @@ class Handler(TimedHandler):
 
         if route == ("GET", "me", 1):
             return self._send(200, accounts.me(username, enrol))
+        if parts and parts[0] == "me" and \
+                parts[1:2] in (["device"], ["devices"]):
+            return self._v2_device_call(method, parts[1:], token, username,
+                                        address)
         if route == ("POST", "logout", 1):
             accounts.logout(token)
             return self._send(200, {})
@@ -3305,13 +3718,14 @@ class Handler(TimedHandler):
 
             def keyset():
                 converted = accounts.change_keyset(username, body, token,
-                                                   vouched)
+                                                   vouched, address)
                 accounts.asked.give_back(address)
                 accounts.audit(None, "account_converted" if converted
                                else "password_changed", username, address)
 
             def login_key():
-                new = accounts.set_login_public(username, vouched, token)
+                new = accounts.set_login_public(username, vouched, token,
+                                                address)
                 accounts.asked.give_back(address)
                 if new:
                     accounts.audit(None, "login_key_added", username, address)
@@ -3375,6 +3789,37 @@ class Handler(TimedHandler):
                     return self._error(403, "You can read this vault but not "
                                             "change it.")
                 return self._upload(token, username, vault_id, address)
+        return self._error(404, "No such endpoint.")
+
+    def _v2_device_call(self, method, parts, token, username, address):
+        """The calls about the account's devices: /v2/me/device is the one
+        whose session this is, /v2/me/devices the list."""
+        accounts = self.accounts
+        own = accounts.session_device(token)
+        what = (method, parts[0], len(parts))
+        if what == ("GET", "devices", 1):
+            return self._change(token, username, lambda: (
+                200, accounts.my_devices(username, own)))
+        if what == ("PUT", "device", 1):
+            body = self._read_body(OPEN_BODY_MAX)
+            return self._change(token, username, lambda: (
+                200, accounts.update_device(username, own, body)))
+        if what == ("DELETE", "device", 1):
+            return self._change(token, username, lambda: (
+                accounts.forget_device(username, own), (200, {}))[1])
+        if len(parts) == 3 and parts[0] == "devices" and \
+                (method, parts[2]) in (("PUT", "name"), ("POST", "remove")):
+            device = parts[1]
+            if not DEVICE_ID.fullmatch(device):
+                return self._error(404, "No such device.")
+            body = self._read_body(OPEN_BODY_MAX)
+            if method == "PUT":
+                return self._change(token, username, lambda: (
+                    200, accounts.rename_device(username, device, body)))
+            order = accounts.checked_removal(username, device, own, body)
+            return self._change(token, username, lambda: (
+                accounts.remove_device(username, device, order, address),
+                (200, {}))[1])
         return self._error(404, "No such endpoint.")
 
     def _v2_vault_call(self, method, tail, count, member, vault_id, actor,
@@ -6217,6 +6662,10 @@ class AdminHandler(TimedHandler):
         "account_recovered": "recovered the account",
         "recovery_failed": "tried to recover the account",
         "recovery_phrase_changed": "changed the recovery phrase",
+        "device_added": "signed in with a new device ({device})",
+        "device_removed": "removed the device {device}",
+        "device_wiped": "deleted the account from the removed device "
+                        "{device} (so the device says)",
         "address_paused": "too many tries from one address: it has to wait",
         "admin_login": "logged in to this page",
         "admin_login_failed": "tried to log in to this page",

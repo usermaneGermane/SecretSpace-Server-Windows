@@ -643,9 +643,12 @@ def test_a_stolen_login_key_of_such_an_account_changes_nothing(server, old):
 
 
 #: Every call there is, but those that take no session at all.
-def every_route(vault, member="bob"):
-    v = f"/v2/vaults/{vault}"
+def every_route(vault, member="bob", device="0f" * 16):
+    v, d = f"/v2/vaults/{vault}", f"/v2/me/devices/{device}"
     return [
+        ("GET", "/v2/me/devices"), ("PUT", "/v2/me/device"),
+        ("DELETE", "/v2/me/device"), ("PUT", d + "/name"),
+        ("POST", d + "/remove"),
         ("PUT", "/v2/me/signing-key"), ("PUT", "/v2/me/pq-keys"),
         ("PUT", "/v2/me/recovery-proof"), ("PUT", "/v2/me/recovery"),
         ("GET", f"/v2/accounts/{member}/public-key"), ("POST", "/v2/vaults"),
@@ -661,7 +664,8 @@ def every_route(vault, member="bob"):
 OPEN = {("GET", "/health"), ("GET", "/v2/prelogin/<user>"),
         ("POST", "/v2/accounts"), ("POST", "/v2/login"),
         ("GET", "/v2/recovery/<user>"), ("POST", "/v2/recovery"),
-        ("GET", "/v2/challenge")}
+        ("GET", "/v2/challenge"), ("POST", "/v2/device-status"),
+        ("POST", "/v2/device-removed")}
 ENROL = {("GET", "/v2/me"), ("PUT", "/v2/me/keyset"),
          ("PUT", "/v2/me/login-key"), ("POST", "/v2/logout")}
 
@@ -681,7 +685,8 @@ def test_the_calls_tried_below_are_all_there_are():
     named = {(m, p.replace("VAULT", "<id>").replace("/members/alice",
                                                     "/members/<user>")
               .replace("/members/bob", "/members/<user>")
-              .replace("accounts/bob", "accounts/<user>"))
+              .replace("accounts/bob", "accounts/<user>")
+              .replace("0f" * 16, "<device>"))
              for m, p in every_route("VAULT")}
     assert named | OPEN | ENROL == documented()
     assert {(m, tuple(p.split("/")[2:])) for m, p in ENROL} == {
