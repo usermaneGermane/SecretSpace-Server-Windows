@@ -72,6 +72,20 @@ have their own repositories:
 | **SecretSpace-Server-Windows** (this one) | the server for Windows |
 | [SecretSpace-Server-Linux](https://github.com/usermaneGermane/SecretSpace-Server-Linux) | the same server for Linux, run by systemd |
 
+## New in 6.1.0: My devices
+
+- **A list of the devices that use an account**, in the apps from 6.1.0 on.
+  One that is lost or no longer used can be removed from any other: the
+  server refuses it at once, and it deletes the account and its vaults from
+  itself the next time it reaches the server. See [My devices](#my-devices-610).
+- **What the server learns:** how many devices an account has, and when each
+  was added, last logged in, last synced and was removed. Their names and
+  types are encrypted.
+- **Update the server first, then the apps, one device at a time.** Apps from
+  6.0 on go on syncing; they are on the list once they are updated.
+- **Restoring an older backup forgets the removals made after it**: see
+  [Backups](#backups).
+
 ## New in 6.0.0: a login for one server only
 
 - **A login is good for this server and no other.** With what it sent until
@@ -477,6 +491,9 @@ password changed there leaves an account that 6.0 cannot let in any more
 restore the backup from before the update, and never run a 5.x server on a
 store that 6.0 has used.
 
+**6.1.0** needs nothing of that. But a 6.0 server on the same store knows no
+removed devices: one you removed could log in there again.
+
 ## Upgrading a server from before 2.1.0
 
 Up to 2.0.0 a server carried the project's old name inside: the programs
@@ -815,6 +832,52 @@ signing key, which its devices keep in the sealed keyset. The request carries
 - `tests/login-vectors.json` has worked examples with fixed keys, made by
   `tests/make_login_vectors.py`.
 
+### My devices (6.1.0)
+
+Each app makes a random **number** for an account on a device (16 bytes, 32
+hex digits) and sends it with every login as `device`. It says which device
+this is and proves nothing: a login still takes all of
+[Logging in](#logging-in-600). Logs hold only its first 8 characters.
+
+- **The list** is in `_v2/devices/<name>.json`: for each device when it was
+  added, last logged in and last synced, and two texts sealed by the apps, its
+  name and its type and version. The server cannot read those. At most 50; a
+  further one pushes out the one that logged in longest ago, which is only
+  forgotten and comes back at its next login.
+- **Apps 6.0** send no number and work as before. The list says only when one
+  last logged in (`older_app_at`).
+- **Removing** takes the signature of the account's signing key, which only
+  its devices have, over four lines of UTF-8 with a line feed between them and
+  none at the end:
+
+  ```
+  SecretSpace 6 remove device
+  <username>      as the account is spelled on the server
+  <device>
+  <removed_at>    2027-01-02T15:30:00Z
+  ```
+
+  The device checks it with its own copy of the key before it deletes
+  anything. So a dishonest server can refuse a device, but cannot make it
+  delete an account.
+- **From then on** the device's sessions are over, a change it had under way is
+  refused, and a login with its number is **410** with the order, before the
+  password is looked at. It can also ask without a login
+  (`/v2/device-status`), as its password is often an old one. The last 500
+  removed devices are remembered.
+- **What it does not do.** A device that stays offline keeps its encrypted
+  copy. Someone who has the master password **and** the Secret Key can log in
+  as a new device: change the master password against that. "Deleted from the
+  device" is what the device said, not proof.
+- **A list that cannot be read** stops no login and no sync, and is left as it
+  is: the calls about devices answer **503**, and the server's log has one
+  line about it. Until it is put right (from a backup, or by deleting the
+  file, which forgets every device and removal), **removed devices are not
+  refused**.
+- A new password and a recovery keep the list. It goes with a deleted account.
+- `/health` lists the feature `"devices"`. `tests/device-vectors.json` has
+  worked examples with fixed keys, made by `tests/make_device_vectors.py`.
+
 ### SecretSpace Server 5.0: post-quantum only (5.0.0)
 
 Step 4 of the post-quantum plan. From 5.0 every vault key the server takes
@@ -877,11 +940,17 @@ like a 2.x one, with the same revision, `If-Match` and history rules.
 | `/v2/prelogin/<user>` | GET | anyone | the Argon2id salt and cost a device needs to turn the master password into keys. A name with no account gets a made-up, stable answer of the same shape, with a spelling of its own, as an account has. **429** when the address asked too often (5.1.10) |
 | `/v2/challenge` | GET | anyone | a one-time number for one signature: `{nonce}`, good for 120 seconds (6.0.0). **429** when the address asked too often |
 | `/v2/accounts` | POST | the sign-up code: the server's **token** until an admin sets one | make an account (and its personal vault). From 6.0.0 `login_public` and `signing_key` are required: Ed25519 public keys, 32 bytes in base64 (**400** otherwise) |
-| `/v2/login` | POST | anyone | the Login Key and the login's signature (6.0.0) → a session, valid 12 hours: `{username, login_key, nonce, certificate, origin, signature}` → `{session, username, expires_in, enrol}`. **401** for a wrong key, a wrong signature or no such account, **412** for a one-time number that is too old or used, **421** when only the server's address is unknown here; see [Logging in](#logging-in-600). Too many wrong tries, whether or not the name has an account, are **429**: see [Limits on trying](#limits-on-trying). **413** for a body over 64 KB |
+| `/v2/login` | POST | anyone | the Login Key and the login's signature (6.0.0) → a session, valid 12 hours: `{username, login_key, nonce, certificate, origin, signature}` → `{session, username, expires_in, enrol}`. From 6.1.0 optionally `device`, the device's number (32 small hex digits; **400** in another form); a removed one gets **410** with `removed`, the order, whatever its password: see [My devices](#my-devices-610). **401** for a wrong key, a wrong signature or no such account, **412** for a one-time number that is too old or used, **421** when only the server's address is unknown here; see [Logging in](#logging-in-600). Too many wrong tries, whether or not the name has an account, are **429**: see [Limits on trying](#limits-on-trying). **413** for a body over 64 KB |
 | `/v2/logout` | POST | session | end this session |
 | `/v2/me` | GET | session | the account: public key, signing key, the login's public key (`login_public`, 6.0.0), post-quantum keys (`mlkem_public`, `mldsa_public`, `pq_sig`, `pq_sig_mldsa`; `""` until set), `can_recover` (whether a recovery proof is stored), keyset, recovery copy and its signature (`recovery_sig`, 5.4.0; `""` when it has none), its vaults (each with its role, key generation and member count) |
 | `/v2/me/keyset` | PUT | session | a new master password: new keyset and Login Key; every other session of the account ends. From 6.0.0 also `login_public`, with `nonce`, `certificate`, `origin` and a `signature` by the account's signing key, as for `login-key`: `{login_key, keyset, login_public, nonce, certificate, origin, signature}` |
 | `/v2/me/login-key` | PUT | session | the login's public key of an account from before 6.0.0: `{login_public, nonce, certificate, origin, signature}`, signed by the account's signing key; an account that has none on the server sends `signing_key` along. The session can then do everything. The same key again is **200**, another one **409** (it comes with a new password); **403** for a wrong signature, **412** and **421** as for a login (6.0.0) |
+| `/v2/device-status` | POST | anyone | was this device removed from the account? `{username, device}` → `{removed}`: the order `{device, removed_at, signature}`, or `null` for a live number, an unknown one and a name with no account. **400** for a bad form, **429** when the address asked too often (6.1.0) |
+| `/v2/device-removed` | POST | anyone | a removed device says that it deleted the account from itself: `{username, device}` → `{}`, whether or not there is such a device. **400** and **429** as above (6.1.0) |
+| `/v2/me/devices` | GET | session | the account's devices: `{this, devices, removed, older_app_at}` (6.1.0) |
+| `/v2/me/device` | PUT / DELETE | session | the session's own device. PUT `{name, about, synced}`, all optional: its sealed name (taken only when it has none yet), its sealed type and version, and `true` after a complete sync → `{name}`, the stored one; **409** when the login named no device or it is not on the list any more. DELETE takes it off the list, at log out; **200** also when it was not there (6.1.0) |
+| `/v2/me/devices/<device>/name` | PUT | session | rename a device on the list: `{name}`, sealed → `{name}`. **404** for any other number (6.1.0) |
+| `/v2/me/devices/<device>/remove` | POST | session | remove a device: `{removed_at, signature}`, signed by the account's signing key. Its sessions end at once. **400** for the own device, **404** for an unknown one, **403** for a wrong signature, **200** and nothing changed when it was removed before (6.1.0) |
 | `/v2/vaults/<id>` | GET / PUT | session, member | the vault blob with its metadata (`blob: null` if nothing is stored yet); PUT: owner or editor, a vault file naming this vault (see *Uploads* below) |
 | `/v2/vaults/<id>/meta` | GET | session, member | its metadata |
 | `/v2/vaults` | POST | session | make a further vault, owned by the caller (**201**): `{id, name, wrapped_key, key_sig, key_sig_pq}` (from 5.0.0 the hybrid wrap and both signatures are required). **400** for a bad id, name or key, **409** if the id is in use, **403** past 50 vaults |
@@ -961,7 +1030,7 @@ The server keeps a log, one JSON line per event, only ever appended:
   who was removed). The vault's owners can read it with `GET
   /v2/vaults/<id>/log`.
 - `_v2/logins.log` for the whole server: logins, accounts made, passwords
-  changed, recoveries and what admins did; and `_v2/attempts.log` (5.4.0):
+  changed, recoveries, devices added and removed (6.1.0) and what admins did; and `_v2/attempts.log` (5.4.0):
   failed logins and recoveries (with the status) and pauses. They are apart so
   that a flood of wrong tries cannot push the logins out. Nothing in the API
   reads them; read them on the server.
@@ -1039,7 +1108,7 @@ phrase** when the master password is forgotten. It goes with the Windows
 
 Everything v2 keeps is in `_v2/` inside the vault store (a 2.x name cannot
 start with `_`), so backing up the store backs it up too: `accounts/`,
-`sessions/` (stored hashed), `vaults/<id>/` (with its `members.json` and
+`devices/` (6.1.0), `sessions/` (stored hashed), `vaults/<id>/` (with its `members.json` and
 `audit.log`), `logins.log`, `attempts.log` and `server.key` (for the made-up pre-login
 answers).
 
@@ -1051,6 +1120,7 @@ Inside `C:\ProgramData\SecretSpace Server\store`:
 _v2\vaults\<id>\vault.enc      the current blob — encrypted
 _v2\vaults\<id>\meta.json      revision, sha256, timestamp, key generation — not encrypted
 _v2\vaults\<id>\history\*.enc  the last 20 revisions — encrypted
+_v2\devices\<name>.json      the account's devices: times plain, names and types encrypted
 _v2\...                        accounts, sessions, logs: see API v2
 <name>\                       a vault of SecretSpace 2.x, no longer served
 ```
@@ -1076,6 +1146,12 @@ than the vault itself. The admin web page's **Backups** makes a copy of the
 store on demand, in `C:\ProgramData\SecretSpace Server\backups` on the same
 disk: copy those elsewhere too.
 
+**Restoring an older backup forgets the removals made after it (6.1.0).** A
+device that you removed since then can log in again with the password the
+account had at the backup, and is not told to delete its copy. After restoring, look
+at **My devices** in an app and remove it again; if it was lost or stolen,
+change the master password as well.
+
 ## Limits on trying
 
 Without a login, someone who reaches the port can ask for the start of a login
@@ -1093,7 +1169,8 @@ an account or sign up. Three counts slow them down:
   20 more a minute; and 120 questions about a name (the two `GET` calls), then
   12 more a minute. One-time numbers (`GET /v2/challenge`, 6.0.0) have a count
   of their own, just as large; one that was used for a right login does not
-  count. A try that is refused because of the first two counts
+  count. So have the questions of a device whether it was removed (6.1.0);
+  a login refused for that is not a wrong try. A try that is refused because of the first two counts
   costs a twentieth of one. Past that the answer is **429** "Too many attempts
   from this address. Wait a minute, then try again."
 
@@ -1139,7 +1216,7 @@ does write who connected, when and from where:
 
 | Where | What | How long |
 |---|---|---|
-| `store\_v2\logins.log` | logins, accounts, recoveries, every change on the admin page: time, event, name, address | until the file reaches 2 MB twice, or the days you set |
+| `store\_v2\logins.log` | logins, accounts, recoveries, devices added and removed (the first 8 characters of their number), every change on the admin page: time, event, name, address | until the file reaches 2 MB twice, or the days you set |
 | `store\_v2\attempts.log` | failed logins and recoveries, also on the admin page, and pauses (5.4.0; before, in `logins.log`) | the same |
 | `store\_v2\vaults\<id>\audit.log` | per vault: uploads, members, key changes: time, event, name, address | the same |
 | `logs\server.log` | every request: address, method, path (with user names), status; the page's requests; errors | a file over 5 MB is renamed to `server.log.1` when the server starts, replacing the earlier one |
@@ -1397,7 +1474,8 @@ The server itself needs no package. `cryptography` is what the tests sign with
 (`tests/signed_login.py`), so that the server's own signature check is held
 against another one. `tests/login-vectors.json` is the same file in every
 SecretSpace repository that logs in; `python tests/make_login_vectors.py`
-writes it.
+writes it. The same goes for `tests/device-vectors.json` and
+`tests/make_device_vectors.py`.
 
 `server/secretspace_server.py` and `server/secretspace_setup.py` are the same files
 as in SecretSpace-Server-Linux — `secretspace_setup.py` holds the setup for both

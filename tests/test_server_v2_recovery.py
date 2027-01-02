@@ -157,7 +157,8 @@ def test_health_lists_vaults_sharing_and_recovery(server):
     _, _, body = server.request("GET", "/health", token=None)
     assert body["features"] == ["vaults", "sharing", "recovery", "signed-keys",
                                 "format-2", "admin", "pq1", "pq2",
-                                "pq-only", "admin-web", "login-sig"]
+                                "pq-only", "admin-web", "login-sig",
+                                "devices"]
 
 
 # --- sign-up with a proof ----------------------------------------------------

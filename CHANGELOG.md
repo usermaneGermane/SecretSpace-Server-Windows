@@ -2,6 +2,22 @@
 
 Every released version of SecretSpace-Server-Windows, newest first. Built from the [GitHub releases](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases). Download, install and checksum notes are left out: they are on each release page. Pre-releases (test versions) are marked.
 
+## [6.1.0](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v6.1.0) - 2027-01-02
+
+### New in 6.1.0: My devices
+
+**See which devices use your account, and remove one you lost.** The list is in the apps from 6.1.0 on, under *Settings*. This is the server's part of it: update the server first.
+
+- **Removing a device works at once.** The server refuses it from that moment, also when it was in the middle of a sync. The next time it reaches the server it deletes the account and its vaults from itself.
+- **Nobody else can do that to a device, not even the server.** The order to delete is signed by the account's own key, which only its devices have, and the device checks it.
+- **What the server learns:** how many devices an account has, and when each was added, last logged in, last synced and was removed. Names and types are encrypted; only your apps can read them.
+- **A device that stays offline keeps its encrypted copy**, and removing does not stop somebody who has your master password and your Secret Key. If a device was stolen, change the master password too.
+- **Restoring an older backup forgets the removals made after it.** Remove those devices again after a restore.
+
+For developers: `POST /v2/login` takes an optional `device`; a removed one gets **410** with `removed`. New: `POST /v2/device-status` and `/v2/device-removed` (without a login), `GET /v2/me/devices`, `PUT` and `DELETE /v2/me/device`, `PUT /v2/me/devices/<device>/name` and `POST /v2/me/devices/<device>/remove`. `/health` lists `devices`; `min_client` stays 6.0.0. Everything is under *My devices* in the README; `tests/device-vectors.json` has examples.
+
+*Works with:* Apps 6.0.0 and newer (Windows, Linux, Android, iPhone). Update the server first.
+
 ## [6.0.0](https://github.com/usermaneGermane/SecretSpace-Server-Windows/releases/tag/v6.0.0) - 2026-12-30
 
 ### New in 6.0.0: a login for one server only

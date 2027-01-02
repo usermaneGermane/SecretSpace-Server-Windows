@@ -1,0 +1,294 @@
+{
+  "about": "SecretSpace 6.1 \"My devices\", made by make_device_vectors.py. Keys, seeds, nonces and raw bytes in hex, everything that is sent as it is sent (standard base64). text_key = HKDF-SHA256(ikm=personal_vault_key, salt='', info=text_key_info, 32). sealed = base64(nonce + AES-256-GCM(text_key, nonce, plain in UTF-8, aad)). An order is signed by signing_seed's key over message: its UTF-8 bytes, with a line feed between the fields and none at the end. bad_orders and bad_texts are about the account and the device of 'this_device', with the keys above them: none may be obeyed, none opens.",
+  "personal_vault_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "text_key_info": "SecretSpace6 device|v1",
+  "text_key": "2ba65bbedbbe5d8809f88486eb8a59adf22cb94a113a0958b67e9b8a6da9cc01",
+  "signing_seed": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "signing_key": "zRSzf5VulTGU/3+3Oz2B3MVh1hp1OAlLfD4aZD7l86o=",
+  "other_personal_vault_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "other_signing_seed": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "other_signing_key": "T9CZzNR9eJPf6ewkQU7LDZtUICMqrTDZHEZb4zy+ZcQ=",
+  "cases": [
+    {
+      "case": "a computer",
+      "username": "Alice",
+      "device": "505152535455565758595a5b5c5d5e5f",
+      "name": {
+        "plain": "Office PC",
+        "nonce": "c0c1c2c3c4c5c6c7c8c9cacb",
+        "aad": "53656372657453706163653620646576696365206e616d6500763100353035313532353335343535353635373538353935613562356335643565356600416c696365",
+        "sealed": "wMHCw8TFxsfIycrLJ//84sqLPYjYWKGobEgbVy7YJWcyHVbV6Q=="
+      },
+      "about": {
+        "plain": "{\"type\":\"windows\",\"version\":\"6.1.0\"}",
+        "nonce": "d0d1d2d3d4d5d6d7d8d9dadb",
+        "aad": "536563726574537061636536206465766963652061626f757400763100353035313532353335343535353635373538353935613562356335643565356600416c696365",
+        "sealed": "0NHS09TV1tfY2drbccH9ermVIbAHez0F/JRwysUm9xhEQEMJ4wywKVg9bkF3n3wVz8O4DGQBuYJ/u9ShTwRfQQ=="
+      },
+      "message": "SecretSpace 6 remove device\nAlice\n505152535455565758595a5b5c5d5e5f\n2027-01-02T15:30:00Z",
+      "message_hex": "536563726574537061636520362072656d6f7665206465766963650a416c6963650a35303531353235333534353535363537353835393561356235633564356535660a323032372d30312d30325431353a33303a30305a",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "QSfrFrFXm3eNIRhMJmyit5oExG2Yw5aWR1n2HovBJ/yLrnW2fmeo5klKRfokZkNb2PtkVrnQFzmYWYnQ2hpLCQ=="
+      }
+    },
+    {
+      "case": "a name in other letters, a username with a space",
+      "username": "alice b",
+      "device": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "name": {
+        "plain": "Eva\u2019s \u0442\u0435\u043b\u0435\u0444\u043e\u043d \ud83d\udcf1",
+        "nonce": "c0c1c2c3c4c5c6c7c8c9cacb",
+        "aad": "53656372657453706163653620646576696365206e616d6500763100663066316632663366346635663666376638663966616662666366646665666600616c6963652062",
+        "sealed": "wMHCw8TFxsfIycrLLe/7aSl3bvhKE8rzquHkQGll99YSUn2EUVHMfX/C+I8KPqYgd0pPUBZSGA=="
+      },
+      "about": {
+        "plain": "{\"type\":\"ios\",\"version\":\"6.1.0\"}",
+        "nonce": "d0d1d2d3d4d5d6d7d8d9dadb",
+        "aad": "536563726574537061636536206465766963652061626f757400763100663066316632663366346635663666376638663966616662666366646665666600616c6963652062",
+        "sealed": "0NHS09TV1tfY2drbccH9ermVIbAHZTsYutclz4J4pgdOXBJarlS8IlQ7Yg1GSCJRmPmoKS8/kBcorTpn"
+      },
+      "message": "SecretSpace 6 remove device\nalice b\nf0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\n2027-01-02T15:30:00Z",
+      "message_hex": "536563726574537061636520362072656d6f7665206465766963650a616c69636520620a66306631663266336634663566366637663866396661666266636664666566660a323032372d30312d30325431353a33303a30305a",
+      "order": {
+        "device": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "MV3DMUQvCim41MbpP9qNvylvzUoDPpXLQBb1+RD2k/to67myV3GnpqWMm9cMbBu7qHpj5nnO8/U5qFk91w5ACw=="
+      }
+    },
+    {
+      "case": "the longest name",
+      "username": "Alice",
+      "device": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "name": {
+        "plain": "\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5fxxxxxxxxxxxxxx",
+        "nonce": "c0c1c2c3c4c5c6c7c8c9cacb",
+        "aad": "53656372657453706163653620646576696365206e616d6500763100663066316632663366346635663666376638663966616662666366646665666600416c696365",
+        "sealed": "wMHCw8TFxsfIycrLjjAFbQBx+3EEd7PZnPOrExF+wcFdCfTrKGviSC+LSxDBtynT2P3ZlvTnUTxOs69S097bEDYvFFeLNKKBdbtFEouPgi4ugcPt3k7Ft5UF1XbhJhg2VGRcQ+7BZie5CQAo1rLZ0oYukAcPZUUz0XvqgS4A/S8AuATA/BY/ZGNIRgiLex1xnoAadMy6j3bml6mz0+OfCBi1L8pVafptif36e/JhTZE14LnK"
+      },
+      "about": {
+        "plain": "{\"type\":\"android\",\"version\":\"6.1.0\"}",
+        "nonce": "d0d1d2d3d4d5d6d7d8d9dadb",
+        "aad": "536563726574537061636536206465766963652061626f757400763100663066316632663366346635663666376638663966616662666366646665666600416c696365",
+        "sealed": "0NHS09TV1tfY2drbccH9ermVIbAHbToP6pRu3cUm9xhEQEMJ4wywKVg9bkF3n3wVfSHAtEeA42hCdC7to1MqgQ=="
+      },
+      "message": "SecretSpace 6 remove device\nAlice\nf0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\n2027-01-02T15:30:00Z",
+      "message_hex": "536563726574537061636520362072656d6f7665206465766963650a416c6963650a66306631663266336634663566366637663866396661666266636664666566660a323032372d30312d30325431353a33303a30305a",
+      "order": {
+        "device": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "WAKEht98Gg8HYXTx9ZLCwYbEiWoNbnHTDH1LxoUX5eauVXaK2fC/4RIW4GGuBrTlpYJ/j8P1a9zCMizHlbf8Dw=="
+      }
+    },
+    {
+      "case": "from a later version: another type, and a key nobody knows yet",
+      "username": "Alice",
+      "device": "505152535455565758595a5b5c5d5e5f",
+      "name": {
+        "plain": "Fridge",
+        "nonce": "c0c1c2c3c4c5c6c7c8c9cacb",
+        "aad": "53656372657453706163653620646576696365206e616d6500763100353035313532353335343535353635373538353935613562356335643565356600416c696365",
+        "sealed": "wMHCw8TFxsfIycrLLuvz786LtYWeN0gZyna3v0Cs9sXoRQ=="
+      },
+      "about": {
+        "plain": "{\"colour\":\"white\",\"type\":\"fridge\",\"version\":\"7.0.0\"}",
+        "nonce": "d0d1d2d3d4d5d6d7d8d9dadb",
+        "aad": "536563726574537061636536206465766963652061626f757400763100353035313532353335343535353635373538353935613562356335643565356600416c696365",
+        "sealed": "0NHS09TV1tfY2drbccHqbKWfdvgHNnYc8JJz3MUm9xpYQlVCtkD0YRNvJxV7g3wedwvsGqst4Le/YGKWv1FQFbBkJxv4aoDmEmovHivzQ9I="
+      },
+      "message": "SecretSpace 6 remove device\nAlice\n505152535455565758595a5b5c5d5e5f\n2027-01-02T15:30:00Z",
+      "message_hex": "536563726574537061636520362072656d6f7665206465766963650a416c6963650a35303531353235333534353535363537353835393561356235633564356535660a323032372d30312d30325431353a33303a30305a",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "QSfrFrFXm3eNIRhMJmyit5oExG2Yw5aWR1n2HovBJ/yLrnW2fmeo5klKRfokZkNb2PtkVrnQFzmYWYnQ2hpLCQ=="
+      }
+    }
+  ],
+  "this_device": {
+    "username": "Alice",
+    "device": "505152535455565758595a5b5c5d5e5f"
+  },
+  "bad_orders": [
+    {
+      "why": "signed for another user",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "SxlQt4BTBMJYnyup+gNABF8bzpdlFiqNTQg3aMphBghqyP9F6Bvnmkt/4ypdCADS+nbyz0Lt+HnDGELN02bIAQ=="
+      }
+    },
+    {
+      "why": "signed for the name in another spelling",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "klkwflZAOXVJ/tEAyZzUoYJiEZcZt/rAcpZksb9foHu99O5d0b+O8oyVJsA4z7y2KnyH/OQxk7At8DFB+md0Dw=="
+      }
+    },
+    {
+      "why": "signed for another device",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "WAKEht98Gg8HYXTx9ZLCwYbEiWoNbnHTDH1LxoUX5eauVXaK2fC/4RIW4GGuBrTlpYJ/j8P1a9zCMizHlbf8Dw=="
+      }
+    },
+    {
+      "why": "right, but for another device than this one",
+      "order": {
+        "device": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "WAKEht98Gg8HYXTx9ZLCwYbEiWoNbnHTDH1LxoUX5eauVXaK2fC/4RIW4GGuBrTlpYJ/j8P1a9zCMizHlbf8Dw=="
+      }
+    },
+    {
+      "why": "another device's number put into this one's order",
+      "order": {
+        "device": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "QSfrFrFXm3eNIRhMJmyit5oExG2Yw5aWR1n2HovBJ/yLrnW2fmeo5klKRfokZkNb2PtkVrnQFzmYWYnQ2hpLCQ=="
+      }
+    },
+    {
+      "why": "signed for another time",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "JZT1Blv1vzowuS8pzW9XjNruNoo6VdOSCG3ttcVLt0SRX6jCitCBX4ktvSt+TGBVZLlSVgaVo6FOkfHoCwZ+DQ=="
+      }
+    },
+    {
+      "why": "the time was changed",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:01Z",
+        "signature": "QSfrFrFXm3eNIRhMJmyit5oExG2Yw5aWR1n2HovBJ/yLrnW2fmeo5klKRfokZkNb2PtkVrnQFzmYWYnQ2hpLCQ=="
+      }
+    },
+    {
+      "why": "signed by another key",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "2bW0ztpQBQv9eGUhWQlnI65+WJPXaISu+AgwV6DirIkIuaVcZvuj0X+hgMwxzV5JZFf/qz91Pe+06HEVW4KmDw=="
+      }
+    },
+    {
+      "why": "signed for something else",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "EQK6T2v0bcDB2CuZlZ9r1I2VwFFY/rhUyt/iiTsuXml7a1YdtB1O0FEF4N7yormFJY0M6rpmeLHHk9R4Ih4YBw=="
+      }
+    },
+    {
+      "why": "signed with a line feed at the end",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "9o2Y7nRR37n6h8KCOPKcw0eEyG7WQdr0mRxKkcpINfVvFPAuvFYoHGC997lRvqn3YaN2IgFeFdGr5uZR8z15Cw=="
+      }
+    },
+    {
+      "why": "one bit of the signature changed",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": "QSfrFrFXm3eNIRlMJmyit5oExG2Yw5aWR1n2HovBJ/yLrnW2fmeo5klKRfokZkNb2PtkVrnQFzmYWYnQ2hpLCQ=="
+      }
+    },
+    {
+      "why": "no signature",
+      "order": {
+        "device": "505152535455565758595a5b5c5d5e5f",
+        "removed_at": "2027-01-02T15:30:00Z",
+        "signature": ""
+      }
+    }
+  ],
+  "bad_texts": [
+    {
+      "why": "sealed for another user",
+      "part": "name",
+      "sealed": "wMHCw8TFxsfIycrLJ//84sqLPYjY3ROi4omYZwvmwfU3QkF+XQ=="
+    },
+    {
+      "why": "sealed for another device",
+      "part": "name",
+      "sealed": "wMHCw8TFxsfIycrLJ//84sqLPYjYWE/NFYHtu4hK3CV1/JV1nw=="
+    },
+    {
+      "why": "sealed with another key",
+      "part": "name",
+      "sealed": "wMHCw8TFxsfIycrLGIgye5futP9Zc3dJSIrPENdhXDcjbqlhjQ=="
+    },
+    {
+      "why": "a name in the place of the type",
+      "part": "about",
+      "sealed": "wMHCw8TFxsfIycrLJ//84sqLPYjYWKGobEgbVy7YJWcyHVbV6Q=="
+    },
+    {
+      "why": "one bit changed",
+      "part": "name",
+      "sealed": "wMHCw8TFxsfIycrLJ//84sqLPYjYWKGobEgbVy7YJWcyHVbV6A=="
+    },
+    {
+      "why": "cut short",
+      "part": "name",
+      "sealed": "wMHCw8TFxsfIycrLJ//84sqLPYg="
+    },
+    {
+      "why": "nothing",
+      "part": "name",
+      "sealed": ""
+    }
+  ],
+  "names": [
+    {
+      "plain": "x",
+      "allowed": true
+    },
+    {
+      "plain": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "allowed": true
+    },
+    {
+      "plain": "\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f\u6a5f",
+      "allowed": true
+    },
+    {
+      "plain": "\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1",
+      "allowed": true
+    },
+    {
+      "plain": "",
+      "allowed": false
+    },
+    {
+      "plain": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "allowed": false
+    },
+    {
+      "plain": "\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1\ud83d\udcf1",
+      "allowed": false
+    },
+    {
+      "plain": "two\nlines",
+      "allowed": false
+    },
+    {
+      "plain": "a\u0000b",
+      "allowed": false
+    },
+    {
+      "plain": "a\u007fb",
+      "allowed": false
+    },
+    {
+      "plain": "a\u0085b",
+      "allowed": false
+    }
+  ]
+}
